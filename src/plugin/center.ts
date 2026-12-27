@@ -249,10 +249,14 @@ export class Center extends Modal {
       });
     for (const v of this.history) {
       const action =
-        v.reason === "edit"
-          ? "编辑前"
-          : (v.reason === "auto" ? "自动合并前" : "处理前") +
-            (v.side === "variant" ? " · 副本" : " · 主文件");
+        v.reason === "trash"
+          ? "移入回收站前"
+          : v.reason === "rename"
+            ? "改名前"
+            : v.reason === "edit"
+              ? "编辑前"
+              : (v.reason === "auto" ? "自动合并前" : "处理前") +
+                (v.side === "variant" ? " · 副本" : " · 主文件");
       const directory = v.path.includes("/") ? v.path.slice(0, v.path.lastIndexOf("/") + 1) : "";
       fileRow(
         el,

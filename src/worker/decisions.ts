@@ -59,6 +59,30 @@ export class Decisions {
     for (const item of this.store.scan<Entry>("retiring:" + this.root + ":").slice(0, 4))
       await this.clean(item);
   }
+  // Reuse the exact-ID retirement ledger so a sleeping client cannot recreate
+  // a removed file, and can rescue any edits made while it was offline.
+  async remove(entry: Entry, receipt: string) {
+    const prev = this.store.get<Close>(this.closed(entry.id));
+    if (prev && !prev.both) ensure(prev.receipt === receipt, "already_resolved", 409);
+    else {
+      await this.api.head(entry);
+      await this.history.save(this.root, entry, receipt, "trash", "main");
+      await this.api.head(entry);
+      this.store.transaction(() => {
+        this.store.set(this.closed(entry.id), {
+          at: Date.now(),
+          variant: { id: entry.id, path: entry.path, hash: entry.hash },
+          both: false,
+          receipt,
+        });
+        this.store.set(this.pending(entry.id), entry);
+      });
+    }
+    if (this.store.get(this.pending(entry.id))) await this.clean(entry);
+    ensure(!this.store.get(this.pending(entry.id)), "trash_pending", 503);
+    const keyForName = "recent:path:" + this.root + ":" + key(entry.path);
+    if (this.store.get<string>(keyForName) === entry.id) this.store.del(keyForName);
+  }
   async view(includeAttachments: boolean, settle = true): Promise<Listing> {
     if (settle) await this.settle();
     const tree = await this.api.tree();

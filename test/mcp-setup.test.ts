@@ -16,6 +16,7 @@ test("MCP setup only exports the selected vault and the explicitly confirmed acc
   const fields = { MCP_LIBRARY_ID: "folder-id", MCP_LIBRARY_NAME: "Lab", MCP_ACCESS: "read" };
   assert.deepEqual(mcpSettings(local, "read"), fields);
   assert.deepEqual(mcpSettings(local, "read-write"), { ...fields, MCP_ACCESS: "read-write" });
+  assert.deepEqual(mcpSettings(local, "manage"), { ...fields, MCP_ACCESS: "manage" });
   assert.throws(() => mcpSettings(local, "admin"));
   assert.throws(() => mcpSettings({ library: { name: ".hidden", id: "bad/name" } }, "read"));
   assert.throws(() => mcpSettings({}, "read"));

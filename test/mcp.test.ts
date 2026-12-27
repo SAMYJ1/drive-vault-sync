@@ -18,11 +18,11 @@ function jar(r: { headers: { getSetCookie: () => string[] } }) {
     .map((c) => c.split(";")[0])
     .join("; ");
 }
-async function lab(t: TestContext) {
+async function lab(t: TestContext, mode = "read-write") {
   const f = await fixture(undefined, site, {
     MCP_LIBRARY_ID: library,
     MCP_LIBRARY_NAME: "Lab",
-    MCP_ACCESS: "read-write",
+    MCP_ACCESS: mode,
   });
   t.after(() => f.dispose());
   const device = await f.connect();
@@ -190,7 +190,7 @@ test("ChatGPT OAuth and Codex clients get separate revocable grants, read-only g
   });
   assert(init.capabilities.tools);
   const visible = (await rpc(f, c.access_token, "tools/list")).tools.map((t: { name: string }) => t.name);
-  assert.deepEqual(visible.sort(), ["fetch", "search", "vault_status"]);
+  assert.deepEqual(visible.sort(), ["fetch", "recall_memory", "search", "vault_status"]);
   await assert.rejects(
     call(f, c.access_token)("create_note", { path: "x.md", text: "x", operation_id: randomId() }),
     /Tool create_note not found/,
@@ -221,6 +221,8 @@ test("notes stay in one vault, use normal Drive receipts and reject stale, dupli
     "create_note",
     "edit_note",
     "fetch",
+    "recall_memory",
+    "record_memory",
     "search",
     "vault_status",
   ]);
@@ -497,4 +499,345 @@ test("UTF-8 notes keep their original leading mark and CRLF on append or targete
     result(await a("fetch", { id: path })).text,
     "\ufeff# 题目\r\n原文\r\n新段\r\n接续\r\n第三段",
   );
+});
+
+const manage = "notes:read notes:write files:manage offline_access";
+const op = () => randomId();
+test("file management needs a distinct explicit grant; ordinary OAuth clients cannot invoke it", async (t) => {
+  const { f } = await lab(t, "manage");
+  const a = await link(f, cb, "notes:read notes:write offline_access");
+  const b = await link(f, googleRedirect, manage);
+  const names = async (token: string) =>
+    (await rpc(f, token, "tools/list")).tools.map((v: { name: string }) => v.name);
+  for (const name of ["list_files", "read_attachment", "write_attachment", "rename_file", "trash_file"]) {
+    assert((await names(a.access_token)).includes(name));
+    assert((await names(b.access_token)).includes(name));
+  }
+  const put = (await rpc(f, b.access_token, "tools/list")).tools.find(
+    (v: { name: string }) => v.name === "write_attachment",
+  );
+  assert.deepEqual(put._meta["openai/fileParams"], ["file"]);
+  const limited = call(f, a.access_token);
+  for (const [name, args] of [
+    ["list_files", {}],
+    ["trash_file", { path: "name.md", operation_id: op(), expected_revision: "a".repeat(64) }],
+    ["write_attachment", { path: "a.png", operation_id: op(), data_base64: "YWJj" }],
+  ] as const) {
+    const denied = await limited(name, args);
+    assert(denied.isError);
+    assert.match(denied._meta["mcp/www_authenticate"][0], /insufficient_scope/);
+    assert.match(denied._meta["mcp/www_authenticate"][0], /files:manage/);
+  }
+  assert.equal(result(await limited("vault_status")).file_management, false);
+  assert.equal((await rpc(f, b.access_token, "tools/list")).tools.length, 13);
+  assert.deepEqual(put.inputSchema.properties.file.required.sort(), ["download_url", "file_id"]);
+});
+test("a versioned rename and reversible trash propagate by stable ID, archive the originals and are safe to replay", async (t) => {
+  const { f, device } = await lab(t, "manage");
+  const use = call(f, (await link(f, cb, manage)).access_token);
+  const path = "old.md",
+    to = "work/new.md";
+  const made = result(await use("create_note", { path, text: "preserve", operation_id: op() }));
+  const original = (await device.api({ kind: "list", library })).entries[0];
+  const rename = { path, new_path: to, operation_id: op(), expected_revision: made.revision };
+  assert((await use("rename_file", { ...rename, new_path: ".obsidian/x.md" })).isError);
+  assert((await use("rename_file", { ...rename, new_path: "x.png" })).isError);
+  const moved = result(await use("rename_file", rename));
+  assert.equal(moved.path, to);
+  assert.equal(result(await use("rename_file", rename)).revision, moved.revision);
+  assert.equal((await device.api({ kind: "list", library })).entries[0].id, original.id);
+  assert.equal(result(await use("fetch", { id: to })).text, "preserve");
+  assert(
+    (await use("trash_file", { path: to, operation_id: op(), expected_revision: made.revision })).isError,
+  );
+  const trash = { path: to, operation_id: op(), expected_revision: moved.revision };
+  f.fake.backupFailure = true;
+  assert((await use("trash_file", trash)).isError);
+  assert.equal(f.db.get(original.id)?.trashed, false);
+  f.fake.backupFailure = false;
+  const receipt = result(await use("trash_file", trash));
+  assert(receipt.trashed && receipt.undo_days === 30);
+  assert(result(await use("trash_file", trash)).replayed);
+  const listing = await device.api({ kind: "list", library, center: true });
+  assert.equal(listing.entries.length, 0);
+  assert.equal(listing.retired[0].id, original.id);
+  assert(f.db.get(original.id)?.trashed);
+  const old = (await device.api({ kind: "history", library })).versions;
+  assert.deepEqual(old.map((v: { reason: string }) => v.reason).sort(), ["rename", "trash"]);
+  const restore = await device.api({
+    kind: "restore",
+    library,
+    snapshot: old.find((v: { reason: string }) => v.reason === "trash").id,
+    opId: op(),
+  });
+  assert.equal(f.db.get(restore.entry.id)?.body, "preserve");
+  assert.notEqual(restore.entry.id, original.id);
+});
+test("attachment read, versioned write, rename and trash are byte-accurate and never accept an arbitrary download URL", async (t) => {
+  const { f, device } = await lab(t, "manage");
+  const use = call(f, (await link(f, cb, manage)).access_token);
+  const path = "images/pic.png",
+    new_path = "images/other.png",
+    bytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 42, 9, 1]);
+  const data_base64 = bytes.toString("base64");
+  const make = { path, data_base64, operation_id: op() };
+  assert((await use("write_attachment", { path: "file.md", operation_id: op(), data_base64 })).isError);
+  assert(
+    (
+      await use("write_attachment", {
+        path,
+        operation_id: op(),
+        file: { download_url: "https://not-an-upload.invalid/x", file_id: "test" },
+      })
+    ).isError,
+  );
+  const added = result(await use("write_attachment", make));
+  assert.equal(added.bytes, bytes.length);
+  assert((await use("write_attachment", { ...make, operation_id: op() })).isError);
+  const files = result(await use("list_files", { kind: "attachment" })).files;
+  assert.equal(files.length, 1);
+  assert.equal(files[0].revision, added.revision);
+  const read = result(await use("read_attachment", { path, format: "base64" }));
+  assert.equal(read.data_base64, data_base64);
+  const next = result(
+    await use("write_attachment", {
+      path,
+      expected_revision: added.revision,
+      operation_id: op(),
+      data_base64: Buffer.concat([bytes, Buffer.from("new")]).toString("base64"),
+    }),
+  );
+  error(
+    await use("trash_file", { path, expected_revision: added.revision, operation_id: op() }),
+    "stale_revision",
+  );
+  const moved = result(
+    await use("rename_file", { path, new_path, expected_revision: next.revision, operation_id: op() }),
+  );
+  assert.equal(moved.path, new_path);
+  assert.equal(
+    result(
+      await use("read_attachment", {
+        path: new_path,
+        format: "base64",
+        offset: 4,
+        expected_revision: moved.revision,
+      }),
+    ).data_base64,
+    Buffer.concat([bytes.subarray(4), Buffer.from("new")]).toString("base64"),
+  );
+  result(
+    await use("trash_file", { path: new_path, expected_revision: moved.revision, operation_id: op() }),
+  );
+  const after = await device.api({ kind: "list", library, center: true, includeAttachments: true });
+  assert.equal(after.entries.length, 0);
+  assert.equal(after.retired.length, 1);
+  assert.equal((await device.api({ kind: "history", library })).versions.length, 3);
+});
+
+test("record_memory groups engineering events by month and video stages by topic without storing secrets or duplicating retries", async (t) => {
+  const { f, device } = await lab(t, "manage"),
+    use = call(f, (await link(f, cb, manage)).access_token);
+  const a = {
+    project: "Sample",
+    date: "2026-07-04",
+    kind: "bug",
+    title: "修复上传重试",
+    summary: "确认响应丢失导致重复追加记录。",
+    verification: "中断网络后重新提交，正文只出现一次。",
+    source: "commit abcdef",
+  };
+  const created = result(await use("record_memory", a));
+  assert.equal(created.path, "30 Projects/Sample/2026-07 开发记录.md");
+  assert.equal(result(await use("record_memory", a)).duplicate, true);
+  const next = result(
+    await use("record_memory", {
+      ...a,
+      kind: "decision",
+      title: "继续使用版本检查",
+      summary: "允许同时处理独立编辑。",
+    }),
+  );
+  assert.equal(next.path, created.path);
+  const note = result(await use("fetch", { id: next.path }));
+  assert.equal(note.text.split("修复上传重试").length, 2);
+  assert(note.text.includes("继续使用版本检查"));
+  const idea = {
+    project: "夜空",
+    date: "2026-07-04",
+    kind: "video",
+    stage: "选题",
+    title: "银河的颜色",
+    summary: "用一组不同曝光时长的照片作比较。",
+  };
+  const video = result(await use("record_memory", idea));
+  assert.equal(video.path, "40 Videos/夜空/银河的颜色.md");
+  assert.equal(
+    result(await use("record_memory", { ...idea, stage: "制作", summary: "完成粗剪。" })).path,
+    video.path,
+  );
+  const old = await device.api({ kind: "history", library });
+  assert.equal(old.versions.length, 2);
+  for (const summary of [
+    "api_key = demo-credential-not-real",
+    "Authorization: Bearer example-token-string",
+    "https://example.invalid/a?token=private",
+    "user: hello\nassistant: world",
+  ]) {
+    error(await use("record_memory", { ...a, summary }), "sensitive_input");
+  }
+  assert((await use("record_memory", { ...a, project: "../bad" })).isError);
+  assert((await use("record_memory", { ...a, date: "2026-02-31" })).isError);
+  assert.equal((await device.api({ kind: "list", library })).entries.length, 2);
+});
+test("recall ranks titles, project context and CJK body terms, refreshes edited entries and filters removed notes", async (t) => {
+  const { f, device } = await lab(t, "manage"),
+    use = call(f, (await link(f, cb, manage)).access_token);
+  const create = async (path: string, text: string) =>
+    (
+      await device.api({
+        kind: "write",
+        library,
+        change: { base: null, path, content: text, opId: randomId() },
+      })
+    ).entry;
+  const src = await create(
+    "30 Projects/Alpha/2026-09 开发记录.md",
+    "# Alpha\n## 2026-09-12 · 修复 · 登录故障\n回调校验导致手机授权失败，已改正回跳地址。",
+  );
+  await create("30 Projects/Beta/2026-09 开发记录.md", "手机授权失败，故障记录。");
+  await create("40 Videos/节目/手机拍摄.md", "选题：手机授权失败如何处理");
+  for (let i = 0; i < 12; i++) await create("archive/noise" + i + ".md", "普通洗衣记录");
+  const answer = result(await use("recall_memory", { project: "Alpha", query: "手机授权失败", limit: 3 }));
+  assert.equal(answer.results[0].path, src.path);
+  assert(answer.results[0].excerpt.includes("回调校验"));
+  assert.equal(answer.indexed, 15);
+  const video = result(await use("recall_memory", { area: "video", query: "手机授权", limit: 3 }));
+  assert.equal(video.results.length, 1);
+  assert(video.results[0].path.startsWith("40 Videos/"));
+  const newRevision = result(
+    await use("edit_note", {
+      path: src.path,
+      old_text: "回调校验",
+      new_text: "证书过期",
+      expected_revision: answer.results[0].revision,
+      operation_id: op(),
+    }),
+  );
+  assert.equal(result(await use("recall_memory", { query: "回调校验" })).results.length, 0);
+  assert.equal(result(await use("recall_memory", { query: "证书过期" })).results[0].path, src.path);
+  result(
+    await use("trash_file", {
+      path: src.path,
+      expected_revision: newRevision.revision,
+      operation_id: op(),
+    }),
+  );
+  assert.equal(result(await use("recall_memory", { query: "证书过期" })).results.length, 0);
+});
+test("hosted file reference is consumed once, never followed across redirects and never receives credentials", async (t) => {
+  const { f } = await lab(t, "manage");
+  const use = call(f, (await link(f, googleRedirect, manage)).access_token);
+  const file = {
+    download_url: "https://upload.oaiusercontent.com/example",
+    file_id: "file-one",
+    file_name: "asset.pdf",
+  };
+  const args = { file, path: "one/asset.pdf", operation_id: op() };
+  const added = result(await use("write_attachment", args));
+  assert.equal(added.bytes, 5);
+  assert(
+    result(
+      await use("write_attachment", {
+        ...args,
+        file: { ...file, download_url: file.download_url + "?renewed=1" },
+      }),
+    ).replayed,
+  );
+  const read = result(await use("read_attachment", { path: args.path, format: "base64" }));
+  assert.deepEqual([...Buffer.from(read.data_base64, "base64")], [0, 255, 1, 2, 3]);
+  error(
+    await use("write_attachment", {
+      file: { ...file, download_url: "https://upload.oaiusercontent.com/next" },
+      path: "two.pdf",
+      operation_id: op(),
+    }),
+    "file_download_failed",
+  );
+  error(
+    await use("write_attachment", {
+      file: { ...file, file_name: "virus.exe" },
+      path: "two.pdf",
+      operation_id: op(),
+    }),
+    "wrong_format",
+  );
+  assert.equal(result(await use("list_files")).files.length, 1);
+});
+test("a pending trash operation can retry after Drive reconnects but never removes a later edit", async (t) => {
+  const { f, device } = await lab(t, "manage");
+  const use = call(f, (await link(f, cb, manage)).access_token);
+  const path = "another.md",
+    base = result(await use("create_note", { path, text: "this text", operation_id: op() }));
+  const original = (await device.api({ kind: "list", library })).entries[0];
+  const args = { path, expected_revision: base.revision, operation_id: op() };
+  f.fake.trashFailure = true;
+  error(await use("trash_file", args), "trash_pending");
+  assert(!f.db.get(original.id)!.trashed);
+  f.fake.trashFailure = false;
+  assert(result(await use("trash_file", args)).trashed);
+  assert.equal((await device.api({ kind: "list", library })).entries.length, 0);
+  assert(f.db.get(original.id)!.trashed);
+  assert.equal((await device.api({ kind: "history", library })).versions.length, 1);
+});
+test("automatic work recording preserves CRLF and rejects troubleshooting secrets", async (t) => {
+  const { f, device } = await lab(t);
+  const use = call(f, (await link(f)).access_token);
+  const path = "30 Projects/demo/2026-06 开发记录.md";
+  await device.api({
+    kind: "write",
+    library,
+    change: { opId: op(), path, base: null, content: "# 日志\r\n已有内容\r\n" },
+  });
+  const event = {
+    date: "2026-06-12",
+    project: "demo",
+    kind: "progress",
+    title: "文档整理",
+    summary: "新内容",
+  };
+  result(await use("record_memory", event));
+  const latest = result(await use("fetch", { id: path })).text;
+  assert(latest.startsWith("# 日志\r\n已有内容\r\n\r\n## "));
+  assert(!latest.replaceAll("\r\n", "").includes("\n"));
+  for (const sample of [
+    "https://server.example.invalid/tool?sig=redacted",
+    "password: example-value",
+    "sk-not-a-real-credential123456",
+    "验证码：123456",
+  ]) {
+    error(await use("record_memory", { ...event, next: sample }), "sensitive_input");
+  }
+});
+
+test("memory results distinguish source notes and unreviewed guides and include a verified path to the evidence", async (t) => {
+  const { f, device } = await lab(t);
+  const use = call(f, (await link(f)).access_token);
+  const guide = "20 Wiki/Entities/Example.md";
+  for (const [path, content] of [
+    ["10 Raw/Web/article.md", "This is a source text."],
+    [
+      guide,
+      '---\ntype: entity\norigin: migration_guide\nreview_state: needs_review\nsource_refs:\n  - "[[10 Raw/Web/article]]"\n---\n# Example\n\nAn example entry for a project.',
+    ],
+  ]) {
+    await device.api({ kind: "write", library, change: { path, base: null, content, opId: op() } });
+  }
+  const row = result(await use("recall_memory", { query: "Example" })).results[0];
+  assert.equal(row.path, guide);
+  assert.equal(row.source_kind, "migration_guide");
+  assert(row.needs_review);
+  assert.deepEqual(row.source_refs, ["10 Raw/Web/article"]);
+  assert.equal(result(await use("fetch", { id: guide })).source_kind, "migration_guide");
+  assert.equal(result(await use("fetch", { id: "10 Raw/Web/article.md" })).source_kind, "raw");
 });

@@ -64,6 +64,20 @@ export async function fixture(
   const pending = new Map<string, { meta: MockFile; id?: string; url: URL; method: string }>();
   const mock = async (r: MFRequest): Promise<MFResponse> => {
     const u = new URL(r.url);
+    if (u.hostname === "upload.oaiusercontent.com") {
+      assert(!r.headers.get("authorization"));
+      assert(!r.headers.get("cookie"));
+      if (u.pathname === "/too-big")
+        return new MFResponse("big", { headers: { "Content-Length": String(25 * 1024 * 1024) } });
+      if (u.pathname === "/next")
+        return new MFResponse(null, {
+          status: 302,
+          headers: { Location: "https://other.invalid/already-blocked" },
+        });
+      return new MFResponse(new Uint8Array([0, 255, 1, 2, 3]), {
+        headers: { "Content-Type": "application/octet-stream", "Content-Length": "5" },
+      });
+    }
     if (u.href === "https://www.googleapis.com/oauth2/v3/certs") return json({ keys: [jwk] });
     if (u.href === "https://oauth2.googleapis.com/revoke") {
       fake.revoked = true;

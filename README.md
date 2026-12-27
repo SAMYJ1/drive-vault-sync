@@ -2,7 +2,7 @@
 
 A self-hosted Obsidian plugin for Markdown and attachments on desktop and mobile. Each operator runs their own Cloudflare Worker with an independent Google OAuth client. There is no shared login service or hard-coded personal account in the generic build.
 
-**0.3.0 · 冲突管理中心**　iPhone、Mac 和其他设备分别登录同一 Google 账号，同步到自己的私有 Drive 目录。电脑不用常开。每个服务只允许一个账号，多台设备可以分别登录和撤销。
+**0.4.0 · 工作记忆和文件管理**　iPhone、Mac 和其他设备分别登录同一 Google 账号，同步到自己的私有 Drive 目录。电脑不用常开。每个服务只允许一个账号，多台设备可以分别登录和撤销。
 
 ## 快速开始
 
@@ -15,9 +15,9 @@ A self-hosted Obsidian plugin for Markdown and attachments on desktop and mobile
 
 可选的 [Drive Vault Notes 连接](docs/mcp.md) 把同一个 Worker 作为远程 MCP 服务。ChatGPT 和 Dot 可以使用一份个人云插件，Codex 也可以用 `codex mcp add` 直接连接。不用额外安装 Obsidian 插件。
 
-默认关闭，只绑定一份已同步的库。开启后可按文件名和正文搜索、读取 Markdown。显式启用读写后支持新建、追加进度和精确替换一个片段。已有文件按版本校验并先备份，未解决的冲突阻止写入。没有删除、改名、切换库和操作附件的工具。
+服务默认关闭，只绑定一份已同步的库。只读模式支持搜索、读取与项目召回。读写模式可新建、追加、精确修改笔记或记录开发进展和视频选题。文件管理模式需另行授权，支持附件、移动、改名和移入回收站。已有文件按版本校验并先备份，未解决的冲突阻止写入。没有永久删除、切换库和对外共享的工具。
 
-使用时可以说「用 Drive Vault Notes 把本次开发的结果和下一步追加到 `项目/进度.md`，保留原文，写完后读回确认」。只在提出请求时执行，不会自动上传聊天或代码。
+使用时可以说「用 Drive Vault Notes 把本次开发的结果和下一步追加到 `项目/进度.md`，保留原文，写完后读回确认」。希望省去每次点名插件的步骤，可选用[按任务召回和记录的指令](docs/work-memory.md)。默认不采集对话、源代码和终端日志。
 
 ## 两台设备改了同一个文件
 
@@ -39,7 +39,7 @@ A self-hosted Obsidian plugin for Markdown and attachments on desktop and mobile
 | 频率 | 编辑后合并上传，手机约 2 秒、桌面约 5 秒。启动、回前台和约每分钟检查，也可手动触发 |
 | 并发 | 不同文件可分别修改。同一文件的改名和独立内容编辑可组合。Markdown 可按行三方合并，重叠编辑及附件分歧进入冲突管理中心 |
 | 旧版本 | 插件覆盖云端内容前备份旧版，自动合并和人工决定前备份两份原稿。私有 Drive 恢复目录占用账号空间 |
-| 删除 | 普通删除不传播。合并或只留一份时，已核对的冲突副本移到回收站。离线新增编辑另存 |
+| 删除 | 普通本机删除不传播。已获文件管理权限的 `trash_file` 可显式回收单个文件并通知其他设备。合并或只留一份时，已核对的冲突副本移到回收站。离线新增编辑另存 |
 | 范围 | 只跟踪由本应用登记的私有 My Drive 文件。每库最多 3,000 个文件和目录，最多 16 层路径。排除隐藏目录、插件配置和根目录下的 `_Local/` |
 
 详见[支持格式、安全模型与恢复](docs/safety.md)。升级保留原有附件开关。没有该选项的早期通用版升级后默认关闭附件，全新安装默认启用。

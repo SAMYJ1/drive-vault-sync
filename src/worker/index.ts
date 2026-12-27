@@ -35,6 +35,7 @@ import {
   provider,
   type MCPConfig,
 } from "./mcp-auth";
+import { RecallIndex } from "./memory-index";
 import { Notes } from "./notes";
 import { serveNotes } from "./mcp";
 
@@ -196,7 +197,12 @@ export class VaultCoordinator extends DurableObject<Env> {
       del: (k: string) => this.del(k),
       transaction: (f: () => void) => this.ctx.storage.transactionSync(f),
     };
-    return new Drive(this.access.access, store);
+    const p = policy(this.env, this.env.APP_ORIGIN.replace(/\/$/, ""));
+    return new Drive(
+      this.access.access,
+      store,
+      p ? new RecallIndex(store, this.env.WRAP_KEY, p.vault.id) : undefined,
+    );
   }
   async alarm() {
     const cleanup = this.tail.then(async () => {
@@ -263,6 +269,7 @@ export class VaultCoordinator extends DurableObject<Env> {
       return serveNotes(
         new Request(req.url, { method: "POST", headers, body }),
         session.write,
+        !!settings.manage,
         async () => new Notes(session, this, await this.driveFor(owner)),
         () => {
           this.access = undefined;

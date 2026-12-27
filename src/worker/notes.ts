@@ -2,8 +2,10 @@ import { hash, ensure, key, safePath, type Entry, type Library } from "../shared
 import { isNote, sizeOf, MAX_TEXT } from "../shared/content";
 import { originalPath, WINDOW_MS } from "../shared/conflicts";
 import type { Drive } from "./drive";
+import { sourceContext } from "./memory";
+import { VaultFiles } from "./vault-files";
 
-export type NotesSession = { id: string; vault: Library; write: boolean };
+export type NotesSession = { id: string; vault: Library; write: boolean; manage?: boolean };
 export interface Journal {
   get<T>(k: string): T | undefined;
   set(k: string, v: unknown, expires: number): void;
@@ -17,8 +19,8 @@ type Memo = { stamp: string; digest: string; device: string; bytes: number; rece
 // Drive also increments its numeric version for metadata-only changes. The
 // client pins the identity, path and bytes. Drive.write still uses the latest
 // server-side numeric version and conditional request for the actual update.
-const revision = (entry: Entry) => hash(JSON.stringify([entry.id, entry.path, entry.hash]));
-const address = (entry: Entry) =>
+export const revision = (entry: Entry) => hash(JSON.stringify([entry.id, entry.path, entry.hash]));
+export const address = (entry: Entry) =>
   "https://drive.google.com/file/d/" + encodeURIComponent(entry.id) + "/view";
 function notePath(path: string) {
   ensure(safePath(path) && isNote(path) && path.normalize("NFC") === path, "unsafe_path");
@@ -51,15 +53,39 @@ export class Notes {
     private journal: Journal,
     private drive: Drive,
   ) {}
+  get files() {
+    return new VaultFiles(this.session, this.journal, this.drive);
+  }
   private get root() {
     return this.session.vault;
+  }
+  async current(path: string) {
+    const { entries, blocked } = await this.drive.noteIndex(this.root);
+    const f = entries.find((e) => e.path === path);
+    if (!f) return;
+    return {
+      text: await this.drive.readNote(this.root, f),
+      revision: await revision(f),
+      conflict: blocked.has(f.id),
+    };
+  }
+  async recall(args: {
+    query: string;
+    project?: string;
+    area?: import("./memory-index").Area;
+    limit?: number;
+    warm_only?: boolean;
+  }) {
+    ensure(this.drive.recallIndex, "index_unavailable", 503);
+    return this.drive.recallIndex.recall(this.drive, this.root, args);
   }
   async status() {
     const { entries, blocked } = await this.drive.noteIndex(this.root);
     return {
       vault: this.root.name,
-      access: this.session.write ? "read-write" : "read",
+      access: this.session.manage ? "manage" : this.session.write ? "read-write" : "read",
       notes: entries.length,
+      file_management: !!this.session.manage,
       conflicts: blocked.size,
       history_days: 30,
     };
@@ -113,6 +139,7 @@ export class Notes {
     const end = boundary(s, Math.min(s.length, offset + 24000));
     return {
       id,
+      ...sourceContext(id, s),
       title: id.split("/").pop()!.slice(0, -3),
       url: address(e),
       revision: rev,

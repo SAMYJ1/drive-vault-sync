@@ -1,3 +1,4 @@
+import type { RecallIndex } from "./memory-index";
 import { Decisions } from "./decisions";
 import { originalPath, sibling } from "../shared/conflicts";
 import { Recovery } from "./recovery";
@@ -99,6 +100,7 @@ export class Drive {
   constructor(
     private access: string,
     private store: Store,
+    readonly recallIndex?: RecallIndex,
   ) {}
   private async send(url: string, opts: RequestInit = {}) {
     const headers = new Headers(opts.headers);
@@ -310,6 +312,7 @@ export class Drive {
         ensure(validRoot(await this.fresh(root)), "library_unavailable", 409);
         await this.verifyPath(root, entry, file);
         await this.trash(file);
+        this.recallIndex?.forget(root, entry.id);
       },
     });
   }
@@ -400,6 +403,7 @@ export class Drive {
     await this.verifyPath(root, requested, item);
     const content = await this.download(item);
     ensure((await hash(content)) === requested.hash, "file_changed", 409);
+    await this.recallIndex?.learn(root, requested, content);
     return { content };
   }
   private finish(intent: Intent, outcome: Entry) {
@@ -675,7 +679,9 @@ export class Drive {
       "write_uncertain",
       503,
     );
-    return this.finish(intent, versionOf(out, c.path));
+    const saved = this.finish(intent, versionOf(out, c.path));
+    await this.recallIndex?.learn(root, saved.entry, c.content);
+    return saved;
   }
   async run(a: Action, device: string) {
     if (a.kind === "libraries") return { libraries: await this.libraries() };
@@ -720,21 +726,46 @@ export class Drive {
   }
   // Agent reads must not run the sync engine's pending trash cleanup.
   async noteIndex(root: Library) {
+    return this.fileIndex(root, false);
+  }
+  async fileIndex(root: Library, attachments = true) {
     const item = await this.fresh(root.id);
     ensure(validRoot(item) && item.name.normalize("NFC") === root.name, "library_unavailable", 409);
-    const listing = await this.decisions(root.id, "notes").view(false, false);
+    const listing = await this.decisions(root.id, "notes").view(attachments, false);
     const blocked = new Set(listing.conflicts.map((c) => c.main.id));
     const variants = new Set(listing.conflicts.map((c) => c.variant.id));
     return {
       entries: listing.entries.filter(
         (e) =>
-          isNote(e.path) &&
+          (attachments || isNote(e.path)) &&
           !variants.has(e.id) &&
           (originalPath(e.path) === e.path ||
             this.store.get<{ both: boolean }>("closed:" + root.id + ":" + e.id)?.both === true),
       ),
       blocked,
     };
+  }
+  async openFile(root: Library, entry: Entry) {
+    return (await this.read(root.id, entry, true)).content;
+  }
+  async changeFile(root: Library, change: Mutation, device: string, rename: boolean) {
+    ensure(
+      !change.conflictOf && (!change.base || rename === (change.path !== change.base.path)),
+      "unsafe_path",
+    );
+    if (rename) {
+      ensure(
+        change.base &&
+          change.base.hash === (await hash(change.content)) &&
+          mime(change.base.path) === mime(change.path),
+        "invalid_destination",
+      );
+      await this.recovery().save(root.id, change.base, change.opId, "rename", "main");
+    } else ensure(!isNote(change.path), "not_binary");
+    return (await this.write(root.id, change, device, rename)).entry;
+  }
+  async removeFile(root: Library, entry: Entry, device: string, op: string) {
+    await this.decisions(root.id, device).remove(entry, op);
   }
   async readNote(root: Library, entry: Entry) {
     ensure(isNote(entry.path), "unsafe_path", 400);

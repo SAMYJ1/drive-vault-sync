@@ -11,7 +11,8 @@ export function mcpSettings(input: unknown, access: string) {
     id = settings?.library?.id;
   if (!validID(id) || !safeSegment(name))
     throw Error("未找到已连接的云端库。请先在 Obsidian 中登录并同步。");
-  if (access !== "read" && access !== "read-write") throw Error("权限只能为 read 或 read-write。");
+  if (access !== "read" && access !== "read-write" && access !== "manage")
+    throw Error("权限只能为 read、read-write 或 manage。");
   return { MCP_LIBRARY_ID: id, MCP_LIBRARY_NAME: name.normalize("NFC"), MCP_ACCESS: access };
 }
 export async function saveMcpSettings(
@@ -42,9 +43,11 @@ async function main() {
     const ask = async (label: string) => (await rl.question(label)).trim();
     const file = resolve(await ask("本机已同步插件的 data.json 路径 "));
     const settings = mcpSettings(JSON.parse(await readFile(file, "utf8")), "read");
-    console.log("选中的笔记库为「" + settings.MCP_LIBRARY_NAME + "」。仅允许访问这一份库的普通 Markdown。");
+    console.log("选中的笔记库为「" + settings.MCP_LIBRARY_NAME + "」。只绑定此库，请在下一步选择权限。");
     const namespace = await ask("单独用于 OAuth 的 Workers KV 命名空间 ID ");
-    const access = (await ask("留空为只读。若允许新建、追加和修改，请输入 read-write ")) || "read";
+    const access =
+      (await ask("留空为只读。笔记读写输入 read-write，另允许附件、改名和移到回收站输入 manage ")) ||
+      "read";
     await saveMcpSettings(file, namespace, access, process.cwd(), settings.MCP_LIBRARY_ID);
     console.log("配置已保存在 .local/，尚未部署。请按 docs/mcp.md 部署并完成客户端登录。");
   } finally {

@@ -10,7 +10,7 @@
 - **写进度**　「把本次已完成的功能、实际测试结果和剩余问题追加到 `开发记录/同步插件.md`。文件不存在就新建，不要改之前的记录。写完读回确认。」
 - **改一段**　「读 `项目/检查清单.md`，只把‘等待手机验证’改成‘手机已验证’。有重复匹配或新版本先停下告诉我。」
 
-这是按请求执行的读写。不开启计划任务，不会自动把每次聊天、仓库文件或终端日志写入笔记。请勿把密钥、个人信息或不需要的原始日志写入开发记录。
+默认按请求执行。也可以选择[开发和视频任务的工作记忆规则](work-memory.md)，由客户端在合适的任务中主动调用工具。服务没有定时扫描对话、仓库和终端日志的任务。不要把密钥、个人敏感信息或原始日志写入开发记录。
 
 ## 部署者准备
 
@@ -22,7 +22,7 @@
    npx cf kv namespaces create --title drive-vault-sync-oauth
    ```
 
-3. 在仓库根目录运行 `npm run setup:mcp`。按提示填写本机已连接库中 `.obsidian/plugins/drive-vault-sync/data.json` 的路径和命名空间 ID。确认显示的是目标库。留空为只读，输入 `read-write` 才开启写入。脚本只导出库名、库 ID、访问模式及 KV 绑定。不要上传原始 `data.json` 或复制其他设备的客户端凭证。
+3. 在仓库根目录运行 `npm run setup:mcp`。按提示填写本机已连接库中 `.obsidian/plugins/drive-vault-sync/data.json` 的路径和命名空间 ID。确认显示的是目标库。留空为只读，`read-write` 允许记录和编辑 Markdown，`manage` 还可授权文件管理。脚本只导出库名、库 ID、访问模式及 KV 绑定。不要上传原始 `data.json` 或复制其他设备的客户端凭证。
 4. 确认 `.local/mcp-secrets.json` 和 `.local/mcp-kv-id` 留在本机。这两个文件已被 Git 忽略。前者提供 `MCP_LIBRARY_ID`、`MCP_LIBRARY_NAME`、`MCP_ACCESS` 三个 Worker Secret。后者提供专用 `OAUTH_KV` 绑定的命名空间 ID。CI 或另一台构建机可通过环境变量 `DVS_MCP_KV_ID` 提供同一个 ID。以后**每次构建部署**都要保留该绑定。缺少绑定时接口会关闭。
 5. 使用下列命令部署已有服务。请核对预览输出中的 `OAUTH_KV`，并确认使用的是原来的单账号服务。
 
@@ -62,6 +62,12 @@ codex mcp list
 
 [Codex MCP 设置](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) · [OpenAI 插件认证](https://developers.openai.com/plugins/build/auth)
 
+### 从早期版本升级
+
+保留 KV 和原服务凭证。需要升级权限时，在本机私有 `.local/mcp-secrets.json` 中更新 `MCP_ACCESS` 并重新部署。仅在明确要管理文件时选 `manage`。切换库须同时核对 `MCP_LIBRARY_ID` 和 `MCP_LIBRARY_NAME`。原范围的访问令牌不能跨到新范围。
+
+Codex 可运行 `codex mcp login drive-vault-notes --scopes notes:read,notes:write,files:manage,offline_access` 申请完整权限。ChatGPT 已有连接若仍只显示笔记工具，先重连恢复笔记权限，再到该插件的 Settings → Refresh tools 刷新清单，随后让主连接 Reconnect 一次。授权页应列出附件、改名和回收站权限。调用 `vault_status` 核对库名和 `file_management`，单凭工具名称可见无法判断是否授权。只读和普通读写模式均不需要文件管理授权。
+
 ## 工具和写入规则
 
 | 工具 | 用途与限制 |
@@ -72,10 +78,19 @@ codex mcp list
 | `create_note` | 仅新建不存在的 `.md`，包括需要的目录。已有同名文件时停止 |
 | `append_note` | 先读后写，传入 `expected_revision`，只在末尾追加 |
 | `edit_note` | 先读后写，用 `old_text` 精确匹配一个片段，仅用非空 `new_text` 替换这一处 |
+| `recall_memory` | 按项目、区域、标题和正文召回少量候选，附摘录、版本、来源与复核标记。详见[工作记忆](work-memory.md) |
+| `record_memory` | 按项目和时间归档简短增量，完全相同的事件去重。自动生成操作号 |
+| `list_files` | 列出单库中的笔记和附件，可筛选路径或类型，返回最新版本 |
+| `read_attachment` | 预览常用图片。其他文件返回摘要和 Drive 地址，也可按偏移读取字节 |
+| `write_attachment` | 保存用户提供的文件。替换须带当前版本，不能用此工具写 Markdown |
+| `rename_file` | 在库内移动或重命名一个同类型文件，保留 Drive ID，不覆盖已有路径 |
+| `trash_file` | 将指定版本移到回收站。备份原文件并同步回收结果，支持 30 天内恢复为新副本 |
 
-写入必须带唯一的 `operation_id`，建议使用 UUID。响应不明时，重试原请求必须使用相同参数及相同操作号。相同操作的回执保留 30 天。对于过期版本或新内容，先读当前笔记并复核修改，再生成新操作号。不要换一个操作号盲目追加。
+除 `record_memory` 自带去重外，写入应带唯一的 `operation_id`，建议使用 UUID。响应不明时，重试原请求必须使用相同参数及相同操作号。相同操作的回执保留 30 天。对于过期版本或新内容，先读当前笔记并复核修改，再生成新操作号。不要换一个操作号盲目追加。
 
-- 支持现有同步范围内的普通 Markdown。单篇 1 MiB，单次提交的每个文本字段不超过 64,000 个 UTF-16 单元。隐藏目录、`_Local/`、附件、历史目录和待处理的冲突副本不可操作。没有删除、移动、改名、分享、直接改写整库或解决冲突的工具。
+- 单篇 Markdown 最大 1 MiB，每个写入文本字段不超过 64,000 个 UTF-16 单元。隐藏目录、`_Local/`、历史目录和待处理的冲突副本不可操作。无永久删除、分享、批量覆盖整库或解决冲突的工具。
+- 文件管理须同时有服务端 `manage` 配置和 `files:manage` 授权。改名保留同文件 ID，已有笔记里的路径不会被服务端批量改写，改名前应核对入链。普通设备上手动移除文件不会触发其他设备删除。明确使用 `trash_file` 时，其他设备只回收已登记且未变动的文件，离线修改优先另存。
+- 通过 [OpenAI 文件参数](https://developers.openai.com/plugins/reference) 接收的附件上限为 24 MiB，只接受 HTTPS 的 OpenAI 文件引用，不跟随跳转。无法传递文件引用的客户端可用 `data_base64` 传最多 512 KiB。更大的本机文件可放到受同步的本地库中。预览支持不超过 512 KiB 的 PNG、JPEG、WebP 和 GIF，精确读取每页 96 KiB。二次读取带 `expected_revision`。视频项目默认只记文本与位置。
 - `stale_revision` 表示文件身份、路径或字节不匹配，需重读。`open_conflict` 要求先在 Obsidian 解决分歧。`ambiguous_text` 要求扩大原文片段。`operation_reused` 表示同一个操作号被用于不同参数。
 - 通过同一个 Durable Object 串行处理各端写入。校验库 ID 和名称、主文件身份、路径及内容，真正提交时再次检查 Drive 版本。仅更新 Drive 内部元数据不会误报正文变动。更新已有笔记前保留旧稿，归档失败停止覆盖。新建笔记会登记到同步清单，其他设备在下一次同步时收到。不要用其他同步工具同时写同一份文件。
 - 未上传的设备本地草稿对云端不可见。先确认 Obsidian 同步完成。iOS 可能暂停后台同步，切回前台或手动检查即可。已有云端笔记不需要 Mac 常开。

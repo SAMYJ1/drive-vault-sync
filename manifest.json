@@ -1,7 +1,7 @@
 {
   "id": "drive-vault-sync",
   "name": "Drive Vault Sync",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "minAppVersion": "1.11.4",
   "description": "Sync Markdown and attachments with Google Drive through your Cloudflare Worker. Merge independent edits, compare images and recover versions for 30 days.",
   "author": "SAMYJ1",

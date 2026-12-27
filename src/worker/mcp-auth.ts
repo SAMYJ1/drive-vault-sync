@@ -15,7 +15,7 @@ export interface MCPConfig extends Secrets {
   MCP_LIBRARY_NAME?: string;
   MCP_ACCESS?: string;
 }
-type Policy = { vault: Library; write: boolean; origin: string };
+type Policy = { vault: Library; write: boolean; origin: string; manage?: boolean };
 export const mcpPaths = new Set([
   "/.well-known/oauth-protected-resource",
   "/.well-known/oauth-protected-resource/mcp",
@@ -32,13 +32,23 @@ export function policy(env: MCPConfig, origin: string): Policy | undefined {
     !env.OAUTH_KV ||
     !validID(id) ||
     !safeSegment(name) ||
-    !["read", "read-write"].includes(env.MCP_ACCESS ?? "") ||
+    !["read", "read-write", "manage"].includes(env.MCP_ACCESS ?? "") ||
     origin !== env.APP_ORIGIN?.replace(/\/$/, "")
   )
     return;
-  return { vault: { id, name }, write: env.MCP_ACCESS === "read-write", origin };
+  return {
+    vault: { id, name },
+    write: env.MCP_ACCESS !== "read",
+    origin,
+    ...(env.MCP_ACCESS === "manage" ? { manage: true } : {}),
+  };
 }
-const scopes = (p: Policy) => ["notes:read", ...(p.write ? ["notes:write"] : []), "offline_access"];
+const scopes = (p: Policy) => [
+  "notes:read",
+  ...(p.write ? ["notes:write"] : []),
+  ...(p.manage ? ["files:manage"] : []),
+  "offline_access",
+];
 const resource = (p: Policy) => p.origin + "/mcp";
 const metadata = "/.well-known/oauth-protected-resource/mcp";
 export const metadataDoc = (p: Policy) => ({
@@ -111,14 +121,14 @@ const esc = (s: string) =>
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#39;");
 // Registration is public. Keep the private vault name off the pre-login page.
-function consent(details: ConsentDescription, handle: string, write: boolean) {
+function consent(details: ConsentDescription, handle: string, write: boolean, manage: boolean) {
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>连接笔记库 · Drive Vault Sync</title><style>
  *{box-sizing:border-box}body{margin:0;background:#f5f6fa;color:#222437;font:16px/1.65 system-ui,-apple-system,"PingFang SC",sans-serif}main{margin:7vh auto;width:min(94%,490px);background:white;border-radius:22px;padding:clamp(20px,5vw,34px);box-shadow:0 12px 45px #3232590d;overflow-wrap:anywhere}small{color:#62627a}header{color:#6352b2;font-weight:650}h1{font-size:24px;margin:14px 0}aside{background:#f5f3ff;border-radius:12px;padding:15px 18px}button{padding:13px;border:none;border-radius:10px;font:inherit;font-weight:600;color:#363649;cursor:pointer;margin-top:10px;width:100%}button[value=approve]{background:#644cc5;color:white}button:focus-visible{outline:3px solid #292348;outline-offset:3px}ul{padding-left:22px}p{margin:12px 0}code{font:inherit;font-weight:600}</style></head>
  <body><main><header>Drive Vault Sync</header><h1>允许连接笔记库吗？</h1>
  <aside><bdi>${esc(details.clientName).slice(0, 150)}</bdi> → <code>${esc(details.redirectHost)}</code><br><small>客户端名称由应用自行填写。${details.redirectIsLoopback ? "授权将交给本机应用，请仅在刚从自己的 Codex 发起连接时继续。" : "请仅在刚从自己的 ChatGPT 发起连接时继续。"}</small></aside>
- <p>仅限部署时指定的<strong>一个笔记库</strong>内的普通 Markdown。连接后可用「笔记库状态」查看库名。</p><ul><li>搜索标题及正文，读取笔记。</li>${write ? "<li>新建、追加和替换指定段落。改写前核对版本并备份 30 天。</li>" : ""}<li>不能删除、改名、读取附件或切换笔记库。</li></ul>
+ <p>范围仅限部署时指定的<strong>一个笔记库</strong>。连接后可用「笔记库状态」查看库名。</p><ul><li>搜索并读取 Markdown，按项目召回工作摘要。</li>${write ? "<li>新建、追加和替换指定段落。改写前核对版本并备份 30 天。</li>" : ""}${manage ? "<li>读取和写入附件，给笔记和附件改名或移入回收站。删除前备份 30 天。</li><li>不可清空回收站或切换笔记库。</li>" : "<li>不能删除、改名、读取附件或切换笔记库。</li>"}</ul>
  <small>被调用的笔记内容会返回给所连接的客户端。使用 Google 确认库主身份，客户端不会获得 Google 令牌。连接可续期，可随时在本库的插件设置中撤销。</small>
- <form method="post" action="/oauth/authorize"><input type="hidden" name="handle" value="${esc(handle)}"><button name="decision" value="approve">允许${write ? "读写" : "只读"}并用 Google 登录</button><button name="decision" value="deny">取消</button></form></main></body></html>`;
+ <form method="post" action="/oauth/authorize"><input type="hidden" name="handle" value="${esc(handle)}"><button name="decision" value="approve">允许${manage ? "读写与文件管理" : write ? "读写" : "只读"}并用 Google 登录</button><button name="decision" value="deny">取消</button></form></main></body></html>`;
 }
 type Store = Journal & { del: (k: string) => void };
 type Binding = { id: string; policy: string };
@@ -153,7 +163,9 @@ export class AgentLogin {
         );
         if (!auth.scope.length) auth.scope = scopes(p);
         ensure(
-          auth.scope.includes("notes:read") && auth.scope.every((s) => scopes(p).includes(s)),
+          auth.scope.includes("notes:read") &&
+            (!auth.scope.includes("files:manage") || auth.scope.includes("notes:write")) &&
+            auth.scope.every((s) => scopes(p).includes(s)),
           "invalid_scope",
         );
         const details = await api.describeConsent(auth);
@@ -166,7 +178,10 @@ export class AgentLogin {
           "Content-Security-Policy",
           "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://accounts.google.com",
         );
-        return new Response(consent(details, handle, auth.scope.includes("notes:write")), { headers });
+        return new Response(
+          consent(details, handle, auth.scope.includes("notes:write"), auth.scope.includes("files:manage")),
+          { headers },
+        );
       }
       const h = form?.get("handle");
       ensure(h && req.headers.get("origin") === p.origin, "invalid_consent", 403);
@@ -237,7 +252,14 @@ export class AgentLogin {
     const expires = Date.now() + idle;
     const entry: Stored = {
       id,
-      name: "MCP · " + client + (auth.scope.includes("notes:write") ? " · 读写" : " · 只读"),
+      name:
+        "MCP · " +
+        client +
+        (auth.scope.includes("files:manage")
+          ? " · 文件管理"
+          : auth.scope.includes("notes:write")
+            ? " · 读写"
+            : " · 只读"),
       expires,
       mcp: props.policy,
     };
@@ -265,6 +287,12 @@ export class AgentLogin {
       row.expires = Date.now() + idle;
       this.state.set("device:" + id, row, row.expires);
     }
-    return { id, vault: this.p.vault, write: this.p.write && grant.scope.includes("notes:write") };
+    const write = this.p.write && grant.scope.includes("notes:write");
+    return {
+      id,
+      vault: this.p.vault,
+      write,
+      manage: write && !!this.p.manage && grant.scope.includes("files:manage"),
+    };
   }
 }

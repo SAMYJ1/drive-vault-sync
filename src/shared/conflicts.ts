@@ -5,7 +5,7 @@ export type Resolution = { opId: string; main: Entry; variant: Entry; choice: Ch
 export type Outcome = { main: Entry; variant: Entry; choice: Choice; at: number };
 export type Retired = { id: string; path: string; hash: string };
 export type Listing = { entries: Entry[]; conflicts: ConflictPair[]; retired: Retired[]; protocol: number };
-export type ArchiveReason = "edit" | "auto" | "resolve";
+export type ArchiveReason = "edit" | "auto" | "resolve" | "trash" | "rename";
 export type Snapshot = {
   id: string;
   path: string;
