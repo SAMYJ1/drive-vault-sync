@@ -49,3 +49,7 @@ npm run verify
 Google Drive 保存可直接打开的原始文件，Worker 可以在处理时读取正文和附件。没有端到端加密，请只连接完全信任的部署，并只在本地库中启用可信插件。设备凭证保存在 Obsidian SecretStorage。不要上传密钥、登录状态或真实笔记到公开 Issue。
 
 本项目是独立开发的个人同步工具，与 Obsidian、Google 和 Cloudflare 均无隶属关系。
+
+## 许可证
+
+[MIT](LICENSE) · Copyright © 2026 Eugene。允许个人使用、商业使用、修改和再发布，请在软件副本或实质性部分中保留版权与许可声明。

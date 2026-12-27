@@ -24,6 +24,7 @@ const shared = {
 await mkdir("dist/plugin", { recursive: true });
 await copyFile("manifest.json", "dist/plugin/manifest.json");
 await copyFile("styles.css", "dist/plugin/styles.css");
+await copyFile("LICENSE", "dist/plugin/LICENSE");
 await build({
   ...shared,
   format: "cjs",
