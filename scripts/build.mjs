@@ -52,6 +52,7 @@ await build({
   ...shared,
   format: "esm",
   entryPoints: ["src/worker/index.ts"],
+  conditions: ["workerd", "worker", "browser"],
   outfile: bundle + "/index.js",
   external: ["cloudflare:workers"],
 });

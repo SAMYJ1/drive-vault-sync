@@ -387,12 +387,16 @@ export class Drive {
     }
     ensure(parent === root, "scope_changed", 409);
   }
-  private async read(root: string, requested: Entry) {
+  private async read(root: string, requested: Entry, allowMetadataChange = false) {
     ensure(validEntry(requested));
     ensure(validRoot(await this.fresh(root)), "library_unavailable", 409);
     const item = await this.fresh(requested.id);
     checkFile(item, root);
-    ensure(item.version === requested.version, "file_changed", 409);
+    ensure(
+      item.version === requested.version || (allowMetadataChange && item.sha256Checksum === requested.hash),
+      "file_changed",
+      409,
+    );
     await this.verifyPath(root, requested, item);
     const content = await this.download(item);
     ensure((await hash(content)) === requested.hash, "file_changed", 409);
@@ -713,5 +717,53 @@ export class Drive {
       default:
         throw new SyncError("bad_action");
     }
+  }
+  // Agent reads must not run the sync engine's pending trash cleanup.
+  async noteIndex(root: Library) {
+    const item = await this.fresh(root.id);
+    ensure(validRoot(item) && item.name.normalize("NFC") === root.name, "library_unavailable", 409);
+    const listing = await this.decisions(root.id, "notes").view(false, false);
+    const blocked = new Set(listing.conflicts.map((c) => c.main.id));
+    const variants = new Set(listing.conflicts.map((c) => c.variant.id));
+    return {
+      entries: listing.entries.filter(
+        (e) =>
+          isNote(e.path) &&
+          !variants.has(e.id) &&
+          (originalPath(e.path) === e.path ||
+            this.store.get<{ both: boolean }>("closed:" + root.id + ":" + e.id)?.both === true),
+      ),
+      blocked,
+    };
+  }
+  async readNote(root: Library, entry: Entry) {
+    ensure(isNote(entry.path), "unsafe_path", 400);
+    const { content } = await this.read(root.id, entry, true);
+    ensure(typeof content === "string", "not_text");
+    return content;
+  }
+  async writeNote(root: Library, change: Mutation, device: string) {
+    ensure(
+      isNote(change.path) && !change.conflictOf && (!change.base || change.base.path === change.path),
+      "unsafe_path",
+    );
+    try {
+      return (await this.write(root.id, change, device)).entry;
+    } catch (e) {
+      if (!change.base || !(e instanceof SyncError) || e.code !== "conflict") throw e;
+      const { entries, blocked } = await this.noteIndex(root);
+      const base = entries.find((x) => x.id === change.base!.id);
+      ensure(base && base.path === change.path && base.hash === change.base.hash, "stale_revision", 409);
+      ensure(!blocked.has(base.id), "open_conflict", 409);
+      if (base.version === change.base.version) throw e;
+      return (await this.write(root.id, { ...change, base }, device)).entry;
+    }
+  }
+  async confirmNote(root: Library, device: string, opId: string, digest: string) {
+    const marker = await hash(JSON.stringify([root.id, device, opId]));
+    const saved = this.store.get<Intent>("op:" + marker);
+    if (!saved || saved.superseded || saved.hash !== digest) return;
+    if (saved.outcome) return saved.outcome;
+    return (await this.recover(root.id, saved))?.entry;
   }
 }

@@ -59,8 +59,8 @@ export class Decisions {
     for (const item of this.store.scan<Entry>("retiring:" + this.root + ":").slice(0, 4))
       await this.clean(item);
   }
-  async view(includeAttachments: boolean): Promise<Listing> {
-    await this.settle();
+  async view(includeAttachments: boolean, settle = true): Promise<Listing> {
+    if (settle) await this.settle();
     const tree = await this.api.tree();
     const index = new Map(tree.entries.map((e) => [e.id, e]));
     const closed = this.store.scan<Close>("closed:" + this.root + ":");

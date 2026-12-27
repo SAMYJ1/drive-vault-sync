@@ -11,6 +11,14 @@ A self-hosted Obsidian plugin for Markdown and attachments on desktop and mobile
 3. 第一台设备在插件里新建私有云端库。其他设备各建空白库，登录同一账号，选择刚才创建的云端库。建议分别使用「MacBook」「Mac mini」等名称，方便撤销设备。
 4. 先用一篇带图片的测试笔记验证两端的上传和下载。正式资料需独立备份。同一目录不要同时使用 iCloud、Obsidian Sync 或其他同步工具。
 
+## 从 Dot、ChatGPT 或 Codex 读写笔记
+
+可选的 [Drive Vault Notes 连接](docs/mcp.md) 把同一个 Worker 作为远程 MCP 服务。ChatGPT 和 Dot 可以使用一份个人云插件，Codex 也可以用 `codex mcp add` 直接连接。不用额外安装 Obsidian 插件。
+
+默认关闭，只绑定一份已同步的库。开启后可按文件名和正文搜索、读取 Markdown。显式启用读写后支持新建、追加进度和精确替换一个片段。已有文件按版本校验并先备份，未解决的冲突阻止写入。没有删除、改名、切换库和操作附件的工具。
+
+使用时可以说「用 Drive Vault Notes 把本次开发的结果和下一步追加到 `项目/进度.md`，保留原文，写完后读回确认」。只在提出请求时执行，不会自动上传聊天或代码。
+
 ## 两台设备改了同一个文件
 
 在「设置 → Drive Vault Sync → 打开冲突管理中心」或命令面板里的「Drive Vault Sync: 冲突管理中心」查看。Mac 上有待处理项时也可以点状态栏。

@@ -9,7 +9,7 @@ export function callbackPath(s: Sites): string {
   if (
     !/^\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/.test(path) ||
     path.length > 180 ||
-    /^\/(?:health|privacy|v1|oauth\/(?:start|finish))(?:\/|$)/.test(path)
+    /^\/(?:health|privacy|v1|mcp|oauth\/(?:start|finish|authorize|token|register))(?:\/|$)/.test(path)
   )
     return "";
   return path;

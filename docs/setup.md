@@ -69,7 +69,7 @@ npx cf deploy --prebuilt --mode production --secrets-file .local/first-deploy.js
 
 ### 升级已有服务
 
-保留原来的 Worker 名称、Durable Object 类和密钥。先编译并预览变更，再部署。不要再次生成 `WRAP_KEY`。
+保留原来的 Worker 名称、Durable Object 类和密钥。先编译并预览变更，再部署。不要再次生成 `WRAP_KEY`。如果已启用 [MCP 笔记接口](mcp.md)，每次构建都要保留 `.local/mcp-kv-id` 或提供 `DVS_MCP_KV_ID`，并检查预览含原来的 `OAUTH_KV` 绑定。
 
 ```sh
 npm ci
@@ -98,3 +98,7 @@ SYNC_ORIGIN=https://notes.example.org LAB_ONLY=1 npm run build
 ```
 
 iPhone 可使用 Finder 文件共享或文件 App，将预装插件但尚未登录的空白库放到「我的 iPhone / Obsidian」，保留隐藏目录。新设备选择现有云端库时，本地同步范围必须为空。正式使用前先验证两端接收、并发冲突和重要附件。
+
+## 5 · 选配 Dot、ChatGPT 与 Codex
+
+普通同步无需启用 MCP。希望从对话读写时，先按[单库接入指南](mcp.md)配置独立授权存储、库范围和访问级别。MCP 令牌仅能调用获准的笔记工具，不会获得 Obsidian 设备的同步或账号管理权限。

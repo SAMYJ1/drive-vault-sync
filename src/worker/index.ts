@@ -22,13 +22,23 @@ import {
   seal,
   unseal,
   type Grant,
-  type Secrets,
 } from "./google";
 import { landing, page, redirect, response, tabStart, tabReturn } from "./page";
 import { boundCallback, callbackPath } from "./origins";
 import { Drive } from "./drive";
+import {
+  AgentLogin,
+  loginRequired,
+  metadataDoc,
+  mcpPaths,
+  policy,
+  provider,
+  type MCPConfig,
+} from "./mcp-auth";
+import { Notes } from "./notes";
+import { serveNotes } from "./mcp";
 
-type Env = Secrets & { COORDINATORS?: DurableObjectNamespace<VaultCoordinator> };
+type Env = MCPConfig & { COORDINATORS?: DurableObjectNamespace<VaultCoordinator> };
 type Flow = {
   redirectUri: string;
   grantRevision: string;
@@ -56,6 +66,7 @@ type Owner = {
 };
 type Session = {
   id: string;
+  mcp?: string;
   name: string;
   proof: string;
   expires: number;
@@ -121,6 +132,12 @@ export class VaultCoordinator extends DurableObject<Env> {
   }
   del(id: string) {
     this.sql.exec("DELETE FROM state WHERE k=?", id);
+  }
+  private limitAgentLogin() {
+    const bucket = "mcp-limit:" + Math.floor(Date.now() / minute);
+    const count = this.get<number>(bucket) ?? 0;
+    ensure(count < 24, "rate_limit", 429);
+    this.set(bucket, count + 1, Date.now() + 2 * minute);
   }
   fetch(req: Request): Promise<Response> {
     const pending = this.tail.then(() => this.handle(req));
@@ -211,6 +228,47 @@ export class VaultCoordinator extends DurableObject<Env> {
     const owner = this.get<Owner>("owner");
     if (owner && this.env.ALLOWED_SUB_SHA256)
       ensure((await hash(owner.sub)) === this.env.ALLOWED_SUB_SHA256, "account_denied", 403);
+    if (p === "/oauth/register") {
+      this.limitAgentLogin();
+      return response({ ok: true });
+    }
+    if (
+      p === "/mcp" ||
+      p === "/oauth/authorize" ||
+      (p === callback && q.get("state")?.startsWith("mcp."))
+    ) {
+      const settings = policy(this.env, origin);
+      ensure(settings, "not_found", 404);
+      if (!owner && p === "/mcp") return loginRequired(settings);
+      ensure(owner && !owner.needsLogin, "connect_obsidian_first", 403);
+      const auth = new AgentLogin(this.env, settings, owner.sub, this);
+      if (p === callback) return auth.finish(req, redirectUri);
+      if (p === "/oauth/authorize") {
+        this.limitAgentLogin();
+        if (req.method === "GET") return auth.authorize(req, redirectUri);
+        ensure(
+          req.method === "POST" &&
+            req.headers.get("content-type")?.split(";")[0] === "application/x-www-form-urlencoded",
+          "bad_form",
+        );
+        return auth.authorize(req, redirectUri, new URLSearchParams(await boundedBody(req, 4096)));
+      }
+      const session = await auth.validate(req);
+      if (!session) return loginRequired(settings);
+      if (req.method !== "POST") return new Response(null, { status: 405, headers: { Allow: "POST" } });
+      ensure(req.headers.get("content-type")?.split(";")[0] === "application/json", "json_required", 415);
+      const body = await boundedBody(req, 900000);
+      const headers = new Headers(req.headers);
+      for (const h of ["Authorization", "Cookie", "Content-Length"]) headers.delete(h);
+      return serveNotes(
+        new Request(req.url, { method: "POST", headers, body }),
+        session.write,
+        async () => new Notes(session, this, await this.driveFor(owner)),
+        () => {
+          this.access = undefined;
+        },
+      );
+    }
     if (p === "/v1/login") {
       const b = await readJSON(req);
       ensure(
@@ -404,7 +462,7 @@ export class VaultCoordinator extends DurableObject<Env> {
     const auth = req.headers.get("authorization")?.match(/^Bearer ([\w-]{43})\.([\w-]{43})$/);
     ensure(auth && owner, "login_required", 401);
     const s = this.get<Session>("device:" + auth[1]);
-    ensure(s, "device_revoked", 401);
+    ensure(s && !s.mcp, "device_revoked", 401);
     const supplied = await hash(auth[2]);
     if (p === "/v1/session") {
       ensure(safeEqual(s.proof, supplied), "device_revoked", 401);
@@ -487,7 +545,10 @@ export default {
     if (req.method === "GET" && (p === "/" || p === "/privacy")) return landing(p === "/privacy");
     if (p === "/health" && req.method === "GET")
       return response({ ok: true, version: __VERSION__, configured: configured(env) });
+    const agent =
+      mcpPaths.has(p) || (p === callbackPath(env) && u.searchParams.get("state")?.startsWith("mcp."));
     if (
+      !agent &&
       !(
         (req.method === "GET" && ["/oauth/start", callbackPath(env)].includes(p)) ||
         (req.method === "POST" &&
@@ -502,8 +563,42 @@ export default {
       (ctx.exports as unknown as { VaultCoordinator: DurableObjectNamespace<VaultCoordinator> })
         .VaultCoordinator;
     try {
-      return await ns.getByName("account:" + (await hash(env.ALLOWED_EMAIL.toLowerCase()))).fetch(req);
-    } catch {
+      const owner = ns.getByName("account:" + (await hash(env.ALLOWED_EMAIL.toLowerCase())));
+      if (agent) {
+        const config = policy(env, u.origin);
+        if (!config) return response({ error: "not_found" }, 404);
+        if (p.startsWith("/.well-known/oauth-protected-resource")) {
+          const result = response(metadataDoc(config));
+          result.headers.set("Access-Control-Allow-Origin", "*");
+          return result;
+        }
+        if (
+          p === "/oauth/register" ||
+          p === "/oauth/token" ||
+          p === "/.well-known/oauth-authorization-server"
+        ) {
+          if (p === "/oauth/register" && req.method === "POST") {
+            const permit = await owner.fetch(new Request(req.url, { method: "POST" }));
+            if (!permit.ok) return permit;
+          }
+          if (req.method === "POST") {
+            const body = await boundedBody(req, 16384);
+            const headers = new Headers(req.headers);
+            headers.delete("Content-Length");
+            req = new Request(req.url, { method: req.method, headers, body });
+          }
+          return await provider(config).fetch(req, env, ctx);
+        }
+        if (p === "/mcp") {
+          const origin = req.headers.get("origin");
+          if (origin && origin !== u.origin && origin !== "https://chatgpt.com")
+            return response({ error: "wrong_origin" }, 403);
+          if (!req.headers.has("authorization")) return loginRequired(config);
+        }
+      }
+      return await owner.fetch(req);
+    } catch (e) {
+      if (e instanceof SyncError) return response({ error: e.code }, e.status);
       return response({ error: "service_unavailable" }, 503);
     }
   },

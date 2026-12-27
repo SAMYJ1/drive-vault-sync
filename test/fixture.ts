@@ -58,6 +58,7 @@ export async function fixture(
     backupFailure: false,
     trashFailure: false,
     sessions: 0,
+    nextId: "",
   };
   const codes = new Map<string, URL>();
   const pending = new Map<string, { meta: MockFile; id?: string; url: URL; method: string }>();
@@ -110,7 +111,11 @@ export async function fixture(
     if (u.hostname !== "www.googleapis.com" || r.headers.get("authorization") !== "Bearer lab-access")
       return json({}, 401);
     if (fake.offline) return json({}, 503);
-    if (u.pathname.endsWith("/generateIds")) return json({ ids: [randomId()] });
+    if (u.pathname.endsWith("/generateIds")) {
+      const id = fake.nextId || randomId();
+      fake.nextId = "";
+      return json({ ids: [id] });
+    }
     const id = u.pathname.split("/files/")[1];
     if (r.method === "GET" && !id) {
       const query = u.searchParams.get("q")!;
@@ -247,7 +252,9 @@ export async function fixture(
       script: readFileSync("dist/worker.mjs", "utf8"),
       modules: true,
       compatibilityDate: "2026-07-21",
+      compatibilityFlags: ["global_fetch_strictly_public"],
       bindings: env,
+      kvNamespaces: ["OAUTH_KV"],
       cf: false,
       outboundService: mock,
       durableObjects: { COORDINATORS: { className: "VaultCoordinator", useSQLite: true } },
@@ -346,6 +353,8 @@ export async function fixture(
   };
   return {
     db,
+    http: (path: string, init: Parameters<typeof mf.dispatchFetch>[1] = {}) =>
+      mf.dispatchFetch(publicOrigin + path, { redirect: "manual", ...init }),
     deploy: async (bindings: Record<string, string>) => {
       await mf.dispose();
       Object.assign(env, bindings);

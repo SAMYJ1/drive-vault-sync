@@ -62,13 +62,14 @@ export async function googleLink(
   pkce: string,
   consent: boolean,
   redirectUri: string,
+  identityOnly = false,
 ) {
   const params = new URLSearchParams({
     client_id: env.GOOGLE_CLIENT_ID,
     redirect_uri: redirectUri,
-    scope: "openid email " + scope,
+    scope: identityOnly ? "openid email" : "openid email " + scope,
     response_type: "code",
-    access_type: "offline",
+    access_type: identityOnly ? "online" : "offline",
     state,
     nonce,
     code_challenge: await challenge(pkce),
@@ -99,6 +100,7 @@ export async function redeemGoogle(
   nonce: string,
   pkce: string,
   redirectUri: string,
+  identityOnly = false,
 ): Promise<Grant> {
   const data = await tokens(env, {
     grant_type: "authorization_code",
@@ -106,7 +108,11 @@ export async function redeemGoogle(
     code_verifier: pkce,
     redirect_uri: redirectUri,
   });
-  ensure(data.scope?.split(/\s+/).includes(scope) && data.id_token, "drive_permission_required", 403);
+  ensure(
+    (identityOnly || data.scope?.split(/\s+/).includes(scope)) && data.id_token,
+    "drive_permission_required",
+    403,
+  );
   const { payload } = await jwtVerify(data.id_token, jwks, {
     algorithms: ["RS256"],
     issuer: [issuer, "accounts.google.com"],
@@ -128,7 +134,7 @@ export async function redeemGoogle(
   return {
     email,
     sub: payload.sub,
-    refresh: data.refresh_token,
+    refresh: identityOnly ? undefined : data.refresh_token,
     expiresAt: data.refresh_token_expires_in
       ? Date.now() + data.refresh_token_expires_in * 1000
       : undefined,
