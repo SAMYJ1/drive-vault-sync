@@ -1,3 +1,5 @@
+import { metaHeader, packet } from "../shared/binary";
+import { isNote, type Content } from "../shared/content";
 import { requestUrl } from "obsidian";
 import {
   SyncError,
@@ -41,6 +43,15 @@ export class Client {
   }
   private async send<T>(path: string, data: unknown, token?: string): Promise<T> {
     const headers: Record<string, string> = { "Content-Type": "application/json" };
+    const upload = path === "/v1/sync" ? packet(data as Action) : undefined;
+    const download =
+      path === "/v1/sync" &&
+      (data as Action).kind === "read" &&
+      !isNote((data as { entry: Entry }).entry.path);
+    if (upload) {
+      headers[metaHeader] = upload.header;
+      headers["Content-Type"] = "application/octet-stream";
+    }
     if (token) headers.Authorization = "Bearer " + token;
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -49,11 +60,14 @@ export class Client {
           url: this.origin + path,
           method: "POST",
           headers,
-          body: JSON.stringify(data),
+          body: upload ? upload.body : JSON.stringify(data),
           throw: false,
         }),
         new Promise<never>((_, reject) => {
-          timeout = setTimeout(() => reject(new SyncError("timeout", 503)), 55000);
+          timeout = setTimeout(
+            () => reject(new SyncError("timeout", 503)),
+            upload || download ? 180000 : 55000,
+          );
         }),
       ]);
       if (result.status < 200 || result.status >= 300) {
@@ -64,6 +78,16 @@ export class Client {
         } catch {}
         throw new SyncError(code, result.status);
       }
+      if (download) {
+        ensure(
+          Object.entries(result.headers).some(
+            ([k, v]) => k.toLowerCase() === "content-type" && v.startsWith("application/octet-stream"),
+          ),
+          "invalid_receipt",
+          503,
+        );
+        return { content: result.arrayBuffer } as T;
+      }
       return result.json as T;
     } catch (e) {
       if (e instanceof SyncError) throw e;
@@ -72,12 +96,13 @@ export class Client {
       clearTimeout(timeout);
     }
   }
-  async begin(deviceName: string, vault: string) {
+  async begin(deviceName: string, vault: string, renewGrant = false) {
     const verifier = randomId();
     const data = await this.send<{ tx: string; until: number }>("/v1/login", {
       challenge: await challenge(verifier),
       deviceName,
       vault,
+      renewGrant,
     });
     ensure(/^[\w-]{43}$/.test(data.tx), "login_expired");
     return { ...data, verifier, origin: this.origin };
@@ -118,11 +143,13 @@ export class Client {
     }
     throw new SyncError("login_required", 401);
   }
-  remote(root: Library) {
+  remote(root: Library, includeAttachments = true) {
     return {
-      list: async () => (await this.api<{ entries: Entry[] }>({ kind: "list", library: root.id })).entries,
+      list: async () =>
+        (await this.api<{ entries: Entry[] }>({ kind: "list", library: root.id, includeAttachments }))
+          .entries,
       read: async (entry: Entry) =>
-        (await this.api<{ content: string }>({ kind: "read", library: root.id, entry })).content,
+        (await this.api<{ content: Content }>({ kind: "read", library: root.id, entry })).content,
       write: async (change: Mutation) =>
         (await this.api<{ entry: Entry }>({ kind: "write", library: root.id, change })).entry,
     };

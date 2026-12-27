@@ -1,9 +1,9 @@
+import { isNote, mime, compatible, limitFor, sizeOf, type Content } from "../shared/content";
+import { bytesOf } from "./bytes";
 import {
   MAX_FILES,
-  MAX_SIZE,
   SyncError,
   ensure,
-  encoder,
   hash,
   key,
   safePath,
@@ -72,17 +72,21 @@ const versionOf = (item: Item, path: string): Entry => {
   ensure(validEntry(v), "missing_checksum", 503);
   return v;
 };
-function checkNote(x: Item, root: string) {
+function checkFile(x: Item, root: string) {
   ensure(
     isPrivate(x) &&
       x.appProperties?.dvsRoot === root &&
-      x.appProperties.dvsType === "note" &&
+      x.appProperties.dvsType === (isNote(x.name) ? "note" : "attachment") &&
       !x.mimeType.startsWith("application/vnd.google-apps.") &&
       x.parents?.length === 1,
     "scope_changed",
     409,
   );
-  ensure(x.size !== undefined && Number(x.size) <= MAX_SIZE, "too_large", 413);
+  ensure(
+    x.size !== undefined && Number.isSafeInteger(Number(x.size)) && Number(x.size) >= 0,
+    "file_changed",
+    409,
+  );
 }
 export class Drive {
   constructor(
@@ -98,7 +102,7 @@ export class Drive {
         ...opts,
         headers,
         redirect: "manual",
-        signal: AbortSignal.timeout(18000),
+        signal: AbortSignal.timeout(opts.body instanceof ArrayBuffer ? 100000 : 25000),
       });
     } catch {
       throw new SyncError("drive_unavailable", 503);
@@ -235,7 +239,7 @@ export class Drive {
         ensure(item.appProperties?.dvsType === "dir", "scope_changed", 409);
         dirs.set(path, item.id);
       } else {
-        checkNote(item, root);
+        checkFile(item, root);
         ensure(safePath(path), "unsafe_path", 409);
         if (!item.sha256Checksum) item.sha256Checksum = await hash(await this.download(item));
         entries.push(versionOf(item, path));
@@ -243,35 +247,22 @@ export class Drive {
     }
     return { entries, byId, dirs };
   }
-  private async download(item: Item) {
+  private async download(item: Item): Promise<Content> {
+    const size = Number(item.size);
+    ensure(size <= limitFor(item.name), "too_large", 413);
     const r = await this.send(api + "/" + item.id + "?alt=media");
-    ensure(
-      !r.headers.has("content-length") || Number(r.headers.get("content-length")) <= MAX_SIZE,
-      "too_large",
-      413,
-    );
-    const reader = r.body?.getReader();
-    let text = "",
-      size = 0;
-    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-    if (reader)
-      while (true) {
-        const block = await reader.read();
-        if (block.done) break;
-        size += block.value.length;
-        ensure(size <= MAX_SIZE, "too_large", 413);
-        text += decoder.decode(block.value, { stream: true });
-      }
-    text += decoder.decode();
-    ensure(size === Number(item.size) && !text.includes("\0"), "file_changed", 409);
-    if (item.sha256Checksum) ensure((await hash(text)) === item.sha256Checksum, "file_changed", 409);
+    const data = await bytesOf(r, size);
+    if (item.sha256Checksum) ensure((await hash(data)) === item.sha256Checksum, "file_changed", 409);
+    if (!isNote(item.name)) return data;
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data);
+    ensure(compatible(item.name, text), "not_text");
     return text;
   }
   private async read(root: string, requested: Entry) {
     ensure(validEntry(requested));
     ensure(validRoot(await this.fresh(root)), "library_unavailable", 409);
     const item = await this.fresh(requested.id);
-    checkNote(item, root);
+    checkFile(item, root);
     ensure(item.version === requested.version, "file_changed", 409);
     let parent = item.parents![0];
     const path = requested.path.split("/");
@@ -317,7 +308,7 @@ export class Drive {
       if (e instanceof SyncError && e.code === "file_unavailable") return;
       throw e;
     }
-    checkNote(item, root);
+    checkFile(item, root);
     if (item.appProperties?.dvsOp === intent.marker && item.sha256Checksum === intent.hash) {
       const entry = versionOf(item, intent.path);
       const confirm = (await this.tree(root)).entries.find((x) => x.id === entry.id);
@@ -331,11 +322,11 @@ export class Drive {
         safePath(c.path) &&
         c.path.normalize("NFC") === c.path &&
         validID(c.opId) &&
-        typeof c.content === "string" &&
-        !c.content.includes("\0") &&
+        compatible(c.path, c.content) &&
         (c.base === null || validEntry(c.base)),
     );
-    ensure(encoder.encode(c.content).length <= MAX_SIZE, "too_large", 413);
+    ensure(sizeOf(c.content) <= limitFor(c.path), "too_large", 413);
+    if (c.base) ensure(isNote(c.base.path) === isNote(c.path), "unsupported_conversion", 409);
     const marker = await hash(JSON.stringify([root, device, c.opId]));
     const dataHash = await hash(c.content);
     const stamp = await hash(
@@ -398,12 +389,12 @@ export class Drive {
     const headers = new Headers();
     const meta: Record<string, unknown> = {
       name,
-      mimeType: "text/markdown",
-      appProperties: { dvsRoot: root, dvsType: "note", dvsOp: marker },
+      mimeType: mime(c.path),
+      appProperties: { dvsRoot: root, dvsType: isNote(c.path) ? "note" : "attachment", dvsOp: marker },
     };
     if (existing) {
       const now = await this.fresh(id);
-      checkNote(now, root);
+      checkFile(now, root);
       ensure(now.version === c.base!.version && now.parents![0] === existing.parents![0], "conflict", 409);
       if (now.etag) headers.set("If-Match", now.etag);
       if (parent !== now.parents![0]) {
@@ -411,20 +402,33 @@ export class Drive {
         params.set("removeParents", now.parents![0]);
       }
     } else Object.assign(meta, { id, parents: [parent] });
-    const boundary = "dvs_" + randomId();
-    const body =
-      "--" +
-      boundary +
-      "\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" +
-      JSON.stringify(meta) +
-      "\r\n--" +
-      boundary +
-      "\r\nContent-Type: text/markdown; charset=UTF-8\r\n\r\n" +
-      c.content +
-      "\r\n--" +
-      boundary +
-      "--\r\n";
-    headers.set("Content-Type", "multipart/related; boundary=" + boundary);
+    const useSession = typeof c.content !== "string" && c.content.byteLength > 4 * 1024 * 1024;
+    if (useSession) params.set("uploadType", "resumable");
+    const target = upload + (existing ? "/" + id : "") + "?" + params;
+    const method = existing ? "PATCH" : "POST";
+    const media = mime(c.path)!;
+    let body: BodyInit;
+    if (useSession) {
+      headers.set("Content-Type", "application/json; charset=UTF-8");
+      headers.set("X-Upload-Content-Type", media);
+      headers.set("X-Upload-Content-Length", String(sizeOf(c.content)));
+      body = JSON.stringify(meta);
+    } else {
+      const boundary = "dvs_" + randomId();
+      const prefix =
+        "--" +
+        boundary +
+        "\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" +
+        JSON.stringify(meta) +
+        "\r\n--" +
+        boundary +
+        "\r\nContent-Type: " +
+        media +
+        (isNote(c.path) ? "; charset=UTF-8" : "") +
+        "\r\n\r\n";
+      body = new Blob([prefix, c.content, "\r\n--" + boundary + "--\r\n"]);
+      headers.set("Content-Type", "multipart/related; boundary=" + boundary);
+    }
     const priorNameLock =
       c.base && key(c.base.path) !== key(c.path) ? "path:" + root + ":" + key(c.base.path) : undefined;
     const intent: Intent = { id, stamp, marker, path: c.path, hash: dataHash, locks, priorNameLock };
@@ -434,11 +438,27 @@ export class Drive {
     });
     let out: Item;
     try {
-      const r = await this.send(upload + (existing ? "/" + id : "") + "?" + params, {
-        headers,
-        method: existing ? "PATCH" : "POST",
-        body,
-      });
+      let r = await this.send(target, { headers, method, body });
+      if (useSession) {
+        // Upload the entire bounded attachment in one resumable-session PUT.
+        // Interruptions are retried by the operation journal, never as a new file ID.
+        const location = r.headers.get("location");
+        ensure(location, "upload_session_invalid", 502);
+        const next = new URL(location);
+        ensure(
+          next.origin === "https://www.googleapis.com" &&
+            next.pathname.startsWith("/upload/drive/") &&
+            !next.username &&
+            !next.password,
+          "upload_session_invalid",
+          502,
+        );
+        r = await this.send(next.href, {
+          method: "PUT",
+          headers: { "Content-Type": media },
+          body: c.content,
+        });
+      }
       out = (await r.json()) as Item;
     } catch (e) {
       if (e instanceof SyncError && e.status < 500) {
@@ -453,7 +473,7 @@ export class Drive {
       }
       throw e;
     }
-    checkNote(out, root);
+    checkFile(out, root);
     if (!out.sha256Checksum) out.sha256Checksum = await hash(await this.download(out));
     ensure(
       out.id === id &&
@@ -479,7 +499,11 @@ export class Drive {
     ensure("library" in a && validID(a.library));
     switch (a.kind) {
       case "list":
-        return { entries: (await this.tree(a.library)).entries };
+        return {
+          entries: (await this.tree(a.library)).entries.filter(
+            (f) => a.includeAttachments === true || isNote(f.path),
+          ),
+        };
       case "read":
         return this.read(a.library, a.entry);
       case "write":

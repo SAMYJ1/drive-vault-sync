@@ -78,6 +78,31 @@ module.exports = class MacProbe extends Plugin {
       nDevices: p.devices.length,
       problems: p.prefs.state.problems,
     });
+    const image = "媒体/并行.png";
+    await signal("assets");
+    if (opts.side === "A") {
+      await v.createFolder("媒体");
+      await v.createBinary(
+        image,
+        new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 255, 192, 200]).buffer,
+      );
+    }
+    async function syncNow() {
+      await wait(() => !p.running);
+      await p.sync(true);
+    }
+    await syncNow();
+    const imageFile = v.getAbstractFileByPath(image);
+    if (!imageFile) throw Error("Attachment not pulled: " + p.message);
+    await this.report({ stage: "assets", data: [...new Uint8Array(await v.readBinary(imageFile))] });
+    await signal("changeImage");
+    await v.modifyBinary(imageFile, new Uint8Array([1, 2, 255, opts.side.charCodeAt(0)]).buffer);
+    await this.report({ stage: "edited" });
+    for (const stage of ["race", "reconcile", "verifyImage"]) {
+      await signal(stage);
+      await syncNow();
+      await this.report({ stage, issues: p.prefs.state.problems.map((x) => x.code) });
+    }
     await signal("auto");
     const until = Date.now();
     await wait(() => v.getAbstractFileByPath("自动接收.md"));

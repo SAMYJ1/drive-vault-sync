@@ -1,3 +1,4 @@
+import { receiveBinary, binaryResponse } from "./bytes";
 import { DurableObject } from "cloudflare:workers";
 import {
   SyncError,
@@ -290,8 +291,8 @@ export class VaultCoordinator extends DurableObject<Env> {
     }
     if (p !== "/v1/exchange" && !req.headers.has("authorization"))
       throw new SyncError("login_required", 401);
-    const b = await readJSON(req);
     if (p === "/v1/exchange") {
+      const b = await readJSON(req);
       ensure(validProof(b.ticket) && validProof(b.tx) && validProof(b.verifier));
       const flow = this.get<Flow>("tx:" + b.tx);
       ensure(
@@ -358,7 +359,22 @@ export class VaultCoordinator extends DurableObject<Env> {
       "session_expired",
       401,
     );
-    const a = b as Action;
+    const a: Action =
+      req.headers.get("content-type")?.split(";")[0].trim() === "application/octet-stream"
+        ? await receiveBinary(req)
+        : await readJSON(req);
+
+    if (a.kind === "renameDevice") {
+      ensure(
+        typeof a.name === "string" &&
+          a.name.trim().length > 0 &&
+          a.name.length <= 48 &&
+          !/[\x00-\x1f\x7f]/.test(a.name),
+      );
+      s.name = a.name.trim();
+      this.set("device:" + s.id, s, s.expires);
+      return response({ ok: true });
+    }
     if (a.kind === "devices") {
       const devices = this.sql
         .exec("SELECT v FROM state WHERE k LIKE 'device:%'")
@@ -415,7 +431,10 @@ export class VaultCoordinator extends DurableObject<Env> {
       transaction: (f: () => void) => this.ctx.storage.transactionSync(f),
     };
     try {
-      return response(await new Drive(this.access.access, store).run(a, s.id));
+      const result = await new Drive(this.access.access, store).run(a, s.id);
+      if ("content" in result && result.content instanceof ArrayBuffer)
+        return binaryResponse(result.content);
+      return response(result);
     } catch (e) {
       if (e instanceof SyncError && e.status === 401) this.access = undefined;
       throw e;

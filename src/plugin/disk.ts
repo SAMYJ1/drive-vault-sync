@@ -1,15 +1,39 @@
 import { App, MarkdownView, TFile, TFolder } from "obsidian";
-import { ensure, safePath, MAX_SIZE } from "../shared/protocol";
+import { ensure, safePath, hash } from "../shared/protocol";
+import { compatible, equalBytes, isNote, limitFor, type Content } from "../shared/content";
 import type { Disk } from "./engine";
 
 export class ObsidianDisk implements Disk {
+  private cached = new Map<string, { size: number; mtime: number; at: number; digest: string }>();
+  invalidate(path?: string) {
+    if (path) this.cached.delete(path);
+    else this.cached.clear();
+  }
+  knownHash(path: string) {
+    if (isNote(path)) return;
+    const item = this.cached.get(path),
+      file = this.file(path);
+    if (
+      item &&
+      Date.now() - item.at < 600000 &&
+      file.stat.size === item.size &&
+      file.stat.mtime === item.mtime
+    )
+      return item.digest;
+  }
   constructor(
     private app: App,
     private active: () => boolean,
+    private attachments: () => boolean = () => true,
   ) {}
   accepts(path: string) {
     const cfg = this.app.vault.configDir;
-    return safePath(path) && !path.startsWith(cfg + "/") && !path.startsWith("_Local/");
+    return (
+      safePath(path) &&
+      (this.attachments() || isNote(path)) &&
+      !path.startsWith(cfg + "/") &&
+      !path.startsWith("_Local/")
+    );
   }
   private check(path: string) {
     ensure(this.active(), "stopped", 409);
@@ -17,7 +41,7 @@ export class ObsidianDisk implements Disk {
   }
   paths() {
     return this.app.vault
-      .getMarkdownFiles()
+      .getFiles()
       .filter((f) => this.accepts(f.path))
       .map((f) => f.path);
   }
@@ -25,7 +49,7 @@ export class ObsidianDisk implements Disk {
     this.check(path);
     const f = this.app.vault.getAbstractFileByPath(path);
     ensure(f instanceof TFile && f.path === path, "local_changed", 409);
-    ensure(f.stat.size <= MAX_SIZE, "too_large", 413);
+    ensure(f.stat.size <= limitFor(path), "too_large", 413);
     return f;
   }
   private verifyOpen(f: TFile, expected: string) {
@@ -41,6 +65,18 @@ export class ObsidianDisk implements Disk {
   }
   async read(path: string) {
     const f = this.file(path);
+    if (!isNote(path)) {
+      const { size, mtime } = f.stat;
+      const bytes = await this.app.vault.readBinary(f);
+      const digest = await hash(bytes);
+      ensure(
+        f.path === path && bytes.byteLength === size && f.stat.size === size && f.stat.mtime === mtime,
+        "local_changed",
+        409,
+      );
+      this.cached.set(path, { size, mtime, at: Date.now(), digest });
+      return bytes;
+    }
     const value = await this.app.vault.read(f);
     this.verifyOpen(f, value);
     return value;
@@ -64,12 +100,29 @@ export class ObsidianDisk implements Disk {
     );
     this.check(path);
   }
-  async create(path: string, content: string) {
+  async create(path: string, content: Content) {
     await this.prepare(path);
-    await this.app.vault.create(path, content);
+    ensure(compatible(path, content), "unsafe_path");
+    if (typeof content === "string") await this.app.vault.create(path, content);
+    else {
+      const file = await this.app.vault.createBinary(path, content);
+      ensure(equalBytes(await this.app.vault.readBinary(file), content), "local_changed", 409);
+    }
   }
-  async replace(path: string, previous: string, next: string) {
+  async replace(path: string, previous: Content, next: Content) {
     const f = this.file(path);
+    ensure(compatible(path, previous) && compatible(path, next), "unsafe_path");
+    if (typeof next !== "string") {
+      // Vault.process is text-only. Check the on-disk bytes again after the network wait.
+      const live = await this.app.vault.readBinary(f);
+      this.check(path);
+      ensure(f.path === path && equalBytes(live, previous), "local_changed", 409);
+      await this.app.vault.modifyBinary(f, next);
+      ensure(equalBytes(await this.app.vault.readBinary(f), next), "local_changed", 409);
+      this.invalidate(path);
+      return;
+    }
+    ensure(typeof previous === "string");
     await this.app.vault.process(f, (text) => {
       this.check(path);
       ensure(text === previous && f.path === path, "local_changed", 409);
@@ -77,10 +130,10 @@ export class ObsidianDisk implements Disk {
       return next;
     });
   }
-  async move(from: string, to: string, previous: string) {
+  async move(from: string, to: string, previous: Content) {
     await this.prepare(to);
     const f = this.file(from);
-    ensure((await this.read(from)) === previous, "local_changed", 409);
+    ensure(equalBytes(await this.read(from), previous), "local_changed", 409);
     this.check(to);
     await this.app.vault.rename(f, to);
   }

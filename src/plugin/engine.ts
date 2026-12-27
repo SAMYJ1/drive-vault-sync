@@ -1,8 +1,7 @@
+import { compatible, equalBytes, isNote, limitFor, sizeOf, type Content } from "../shared/content";
 import {
   MAX_FILES,
-  MAX_SIZE,
   SyncError,
-  encoder,
   ensure,
   hash,
   key,
@@ -15,14 +14,16 @@ import {
 
 export interface Disk {
   paths(): string[];
-  read(path: string): Promise<string>;
-  create(path: string, content: string): Promise<void>;
-  replace(path: string, previous: string, next: string): Promise<void>;
-  move(from: string, to: string, previous: string): Promise<void>;
+  accepts?(path: string): boolean;
+  knownHash?(path: string): string | undefined;
+  read(path: string): Promise<Content>;
+  create(path: string, content: Content): Promise<void>;
+  replace(path: string, previous: Content, next: Content): Promise<void>;
+  move(from: string, to: string, previous: Content): Promise<void>;
 }
 export interface Remote {
   list(): Promise<Entry[]>;
-  read(entry: Entry): Promise<string>;
+  read(entry: Entry): Promise<Content>;
   write(change: Mutation): Promise<Entry>;
 }
 type Pending = { id: string; hash: string; base: Entry | null; path: string };
@@ -42,16 +43,16 @@ export const emptyState = (): State => ({
   problems: [],
 });
 export type Report = { sent: number; received: number; conflicts: number; problems: Problem[] };
-const checkText = (content: string) => {
-  ensure(typeof content === "string" && !content.includes("\0"), "not_text");
-  ensure(encoder.encode(content).length <= MAX_SIZE, "too_large", 413);
+const checkContent = (path: string, content: Content) => {
+  ensure(compatible(path, content), "not_text");
+  ensure(sizeOf(content) <= limitFor(path), "too_large", 413);
 };
 export function renamed(state: State, from: string, to: string) {
   for (const record of Object.values(state.records)) {
     const current = state.renames[record.id] ?? record.path;
     if (current !== from && !current.startsWith(from + "/")) continue;
     const dest = (to + current.slice(from.length)).normalize("NFC");
-    if (safePath(dest)) state.renames[record.id] = dest;
+    if (safePath(dest) && isNote(dest) === isNote(current)) state.renames[record.id] = dest;
   }
 }
 export class Engine {
@@ -64,7 +65,9 @@ export class Engine {
   async sync(): Promise<Report> {
     const { disk, remote, state } = this;
     const report: Report = { sent: 0, received: 0, conflicts: 0, problems: [] };
-    const remoteFiles = await remote.list();
+    const all = await remote.list();
+    ensure(Array.isArray(all) && all.every(validEntry), "invalid_manifest");
+    const remoteFiles = all.filter((f) => disk.accepts?.(f.path) ?? true);
     const diskPaths = disk.paths();
     ensure(
       Array.isArray(remoteFiles) && remoteFiles.length <= MAX_FILES && diskPaths.length <= MAX_FILES,
@@ -84,7 +87,7 @@ export class Engine {
       byId.set(f.id, f);
       byName.set(key(f.path), f);
     }
-    const baselines = Object.values(state.records);
+    const baselines = Object.values(state.records).filter((r) => disk.accepts?.(r.path) ?? true);
     ensure(baselines.every(validEntry), "invalid_state");
     const absent = baselines.filter((r) => !byId.has(r.id));
     ensure(!absent.length || (absent.length < 5 && absent.length < baselines.length), "remote_loss");
@@ -119,8 +122,8 @@ export class Engine {
       delete state.pending[key(f.path)];
       await this.persist();
     };
-    const push = async (path: string, content: string, base: Entry | null) => {
-      checkText(content);
+    const push = async (path: string, content: Content, base: Entry | null) => {
+      checkContent(path, content);
       const digest = await hash(content);
       const old = state.pending[key(path)];
       const op =
@@ -149,20 +152,25 @@ export class Engine {
     };
     const fetchText = async (f: Entry) => {
       const text = await remote.read(f);
-      checkText(text);
+      checkContent(f.path, text);
       ensure((await hash(text)) === f.hash, "file_changed", 409);
       return text;
     };
-    const copyConflict = async (path: string, content: string, f: Entry) => {
-      const suffix = " (冲突 " + (await hash(f.id + ":" + f.version + ":" + content)).slice(0, 12) + ").md";
+    const copyConflict = async (path: string, content: Content, f: Entry) => {
+      const ext = path.slice(path.lastIndexOf("."));
+      const suffix =
+        " (冲突 " +
+        (await hash(f.id + ":" + f.hash + ":" + (await hash(content)))).slice(0, 12) +
+        ")" +
+        ext;
       const parts = path.split("/");
-      let title = parts.pop()!.slice(0, -3);
-      while (encoder.encode(title + suffix).length > 230) title = Array.from(title).slice(0, -1).join("");
+      let title = parts.pop()!.slice(0, -ext.length);
+      while (sizeOf(title + suffix) > 230) title = Array.from(title).slice(0, -1).join("");
       const name = [...parts, title + suffix].join("/").normalize("NFC");
       ensure(safePath(name), "unsafe_path");
       const here = local.get(key(name)),
         there = byName.get(key(name));
-      if (here) ensure((await disk.read(here)) === content, "name_taken");
+      if (here) ensure(equalBytes(await disk.read(here), content), "name_taken");
       if (there) ensure(there.hash === (await hash(content)), "name_taken");
       reserved.add(key(name));
       if (!here) {
@@ -191,8 +199,18 @@ export class Engine {
         return;
       }
       const localPath = source.normalize("NFC");
+      if (
+        base &&
+        base.path === localPath &&
+        f.path === localPath &&
+        base.hash === f.hash &&
+        disk.knownHash?.(source) === f.hash
+      ) {
+        if (base.version !== f.version || state.pending[key(f.path)]) await remember(f);
+        return;
+      }
       const content = await disk.read(source);
-      checkText(content);
+      checkContent(localPath, content);
       const bodyHash = await hash(content);
       if (bodyHash === f.hash && localPath === f.path) {
         if (
@@ -203,6 +221,20 @@ export class Engine {
           state.pending[key(f.path)]
         )
           await remember(f);
+        return;
+      }
+      // If the previous write was acknowledged by Drive but its response was lost,
+      // use that saved digest as the common base for newer local edits.
+      const sent = state.pending[key(localPath)];
+      if (
+        sent &&
+        sent.hash === f.hash &&
+        sent.path === f.path &&
+        (!sent.base || sent.base.id === f.id) &&
+        bodyHash !== f.hash
+      ) {
+        await remember(f);
+        await push(localPath, content, f);
         return;
       }
       const changedHere = !base || base.hash !== bodyHash || base.path !== localPath;
@@ -219,7 +251,35 @@ export class Engine {
         problem(localPath, "name_taken");
         return;
       }
-      if (changedHere && changedThere) await copyConflict(localPath, content, f);
+      if (base && changedHere && changedThere) {
+        // The path and bytes are independent fields. Combine a rename-only
+        // change and a content-only change using the last confirmed baseline.
+        const movedHere = base.path !== localPath,
+          movedThere = base.path !== f.path;
+        const editedHere = base.hash !== bodyHash,
+          editedThere = base.hash !== f.hash;
+        if (movedHere && !movedThere && (!editedHere || bodyHash === f.hash)) {
+          const latest = bodyHash === f.hash ? content : await fetchText(f);
+          if (bodyHash !== f.hash) await disk.replace(source, content, latest);
+          await push(localPath, latest, f);
+          return;
+        }
+        if (movedThere && !movedHere && !editedThere) {
+          await disk.move(source, f.path, content);
+          local.delete(key(source));
+          local.set(key(f.path), f.path);
+          await remember(f, localPath);
+          await push(f.path, content, f);
+          return;
+        }
+        if (movedHere && movedThere && localPath === f.path && !editedThere) {
+          await push(f.path, content, f);
+          return;
+        }
+      }
+      const sameRenameOnly =
+        base && base.path !== localPath && localPath === f.path && bodyHash === base.hash;
+      if (changedHere && changedThere && !sameRenameOnly) await copyConflict(localPath, content, f);
       const remoteText = bodyHash === f.hash ? content : await fetchText(f);
       let dest = source;
       if (localPath !== f.path) {

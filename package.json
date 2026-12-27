@@ -1,6 +1,6 @@
 {
   "name": "drive-vault-sync",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -9,7 +9,8 @@
     "test": "npm run build && node --import tsx --test test/*.test.ts",
     "verify": "npm run check && npm test",
     "deploy": "npm run build && cf deploy --prebuilt --mode production",
-    "test:mac": "npm run build && node --import tsx test/macos/run.mts"
+    "test:mac": "npm run build && node --import tsx test/macos/run.mts",
+    "setup:secrets": "node --import tsx scripts/bootstrap.ts"
   },
   "engines": {
     "node": ">=22.18.0"

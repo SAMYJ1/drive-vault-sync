@@ -1,5 +1,6 @@
 import { SyncError } from "../shared/protocol";
 export const messages: Record<string, string> = {
+  bad_device_name: "设备名称需要 1 到 48 个字符",
   invalid_origin: "请填写自己的 HTTPS 同步服务地址",
   not_configured: "服务还未配置好 Google 登录",
   login_expired: "登录已过期或打开了其他笔记库，请在本机重试",
@@ -22,7 +23,7 @@ export const messages: Record<string, string> = {
   missing_local: "本机文件缺失，保留云端原件",
   missing_remote: "云端文件缺失，保留本机原件",
   library_unavailable: "无法访问原云端库，不会创建替代库",
-  too_large: "超出单篇 1 MiB 的限制",
+  too_large: "文件过大，Markdown 上限 1 MiB，附件上限 24 MiB",
   library_too_large: "已超过小型笔记库的数量上限",
   file_unavailable: "远端文件无法访问",
   file_changed: "远端文件有新版本，将重新比对",

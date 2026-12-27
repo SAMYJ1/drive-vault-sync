@@ -39,6 +39,7 @@ class Cloud implements Remote {
     return this.db.get(f.id)!.content;
   }
   async write(m: Mutation) {
+    assert(typeof m.content === "string");
     const saved = this.db.get(m.base?.id ?? "");
     if (
       saved?.version !== m.base?.version ||
@@ -76,7 +77,7 @@ async function shared() {
   await b.sync();
   return { a, b, c };
 }
-test("markdown scope and traversal checks", () => {
+test("sync scope and traversal checks", () => {
   assert(safePath(note));
   for (const item of [
     "../x.md",
@@ -88,9 +89,12 @@ test("markdown scope and traversal checks", () => {
     "\\test.md",
     "./abc",
     "a//b.md",
-    "a.txt",
+    "a.dll",
     "CON.md",
-    "x.png",
+    "x.exe",
+    "config.json",
+    "private.pem",
+    "_Local/private.jpg",
   ])
     assert(!safePath(item), item);
 });
@@ -201,4 +205,58 @@ test("first contact with same path cannot overwrite unpublished changes", async 
   await other.sync();
   assert.equal(other.disk.files.size, 2);
   assert.equal(c.db.size, 2);
+});
+
+test("Mac A moving a file and Mac B editing it retain the new path and text in either order", async () => {
+  for (const renameFirst of [true, false]) {
+    const { a, b, c } = await shared();
+    const dest = "新位置/随笔.md";
+    await a.disk.move(note, dest, "草稿");
+    renamed(a.s, note, dest);
+    b.disk.files.set(note, "Mac B 的补充");
+    const [first, second] = renameFirst ? [a, b] : [b, a];
+    for (const d of [first, second, first, second]) await d.sync();
+    assert.equal(c.db.size, 1);
+    assert.equal((await c.list())[0].path, dest);
+    assert.equal(a.s.conflicts.length + b.s.conflicts.length, 0);
+    for (const d of [a, b]) {
+      assert.equal(await d.disk.read(dest), "Mac B 的补充");
+      assert.equal(d.disk.files.size, 1);
+    }
+  }
+});
+test("two Macs working on different notes converge without copies", async () => {
+  const { a, b, c } = await shared();
+  await b.disk.create("second.md", "two");
+  await b.sync();
+  await a.sync();
+  a.disk.files.set(note, "Mac A");
+  b.disk.files.set("second.md", "Mac B");
+  await Promise.all([a.sync(), b.sync()]);
+  await Promise.all([a.sync(), b.sync()]);
+  assert.equal(c.db.size, 2);
+  assert.deepEqual(a.disk.files, b.disk.files);
+  assert.equal(await a.disk.read("second.md"), "Mac B");
+  assert.equal(await b.disk.read(note), "Mac A");
+});
+test("lost reply plus a newer local edit is not an external conflict", async () => {
+  const { a, b, c } = await shared();
+  a.disk.files.set(note, "first request");
+  c.lost = true;
+  await assert.rejects(a.sync(), /timeout/);
+  a.disk.files.set(note, "newer");
+  await a.sync();
+  await b.sync();
+  assert.equal(c.db.size, 1);
+  assert.equal(a.s.conflicts.length, 0);
+  assert.equal(await b.disk.read(note), "newer");
+});
+test("identical simultaneous edits are idempotent", async () => {
+  const { a, b, c } = await shared();
+  a.disk.files.set(note, "same edit");
+  b.disk.files.set(note, "same edit");
+  await a.sync();
+  await b.sync();
+  assert.equal(c.writes, 2);
+  assert.equal(c.db.size, 1);
 });

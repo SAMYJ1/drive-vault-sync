@@ -1,4 +1,5 @@
-export const MAX_SIZE = 1024 * 1024;
+import { mime, MAX_TEXT, type Content } from "./content";
+export const MAX_SIZE = MAX_TEXT;
 export const MAX_FILES = 3000;
 export const LOGIN_ACTION = "drive-vault-sync";
 export type Entry = { id: string; path: string; version: string; hash: string };
@@ -7,16 +8,17 @@ export type Device = { id: string; name: string; expires: number; current: boole
 export type Mutation = {
   opId: string;
   path: string;
-  content: string;
+  content: Content;
   base: Entry | null;
 };
 export type Action =
   | { kind: "libraries" }
   | { kind: "createLibrary"; name: string; opId: string }
-  | { kind: "list"; library: string }
+  | { kind: "list"; library: string; includeAttachments?: boolean }
   | { kind: "read"; library: string; entry: Entry }
   | { kind: "write"; library: string; change: Mutation }
   | { kind: "devices" }
+  | { kind: "renameDevice"; name: string }
   | { kind: "revoke"; device: string }
   | { kind: "disconnect" };
 export type Link = { device: string; secret: string; account: string; email: string };
@@ -46,8 +48,7 @@ export function safeSegment(x: unknown): x is string {
   );
 }
 export function safePath(p: unknown): p is string {
-  if (typeof p !== "string" || !p.toLowerCase().endsWith(".md") || encoder.encode(p).length > 900)
-    return false;
+  if (typeof p !== "string" || !mime(p) || encoder.encode(p).length > 900) return false;
   const parts = p.split("/");
   return parts.length <= 16 && parts.every(safeSegment) && parts[0].toLowerCase() !== "_local";
 }
@@ -74,12 +75,14 @@ export function b64(bytes: Uint8Array) {
   return btoa(s).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
 }
 export const randomId = () => b64(crypto.getRandomValues(new Uint8Array(32)));
-export async function digest(s: string) {
-  return new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(s)));
+export async function digest(s: Content) {
+  return new Uint8Array(
+    await crypto.subtle.digest("SHA-256", typeof s === "string" ? encoder.encode(s) : s),
+  );
 }
 export async function challenge(s: string) {
   return b64(await digest(s));
 }
-export async function hash(s: string) {
+export async function hash(s: Content) {
   return Array.from(await digest(s), (b) => b.toString(16).padStart(2, "0")).join("");
 }

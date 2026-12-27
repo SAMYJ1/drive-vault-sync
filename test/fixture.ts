@@ -1,3 +1,5 @@
+import { metaHeader, packet } from "../src/shared/binary";
+import { sizeOf, type Content } from "../src/shared/content";
 import { Miniflare, Request as MFRequest, Response as MFResponse } from "miniflare";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { readFileSync } from "node:fs";
@@ -15,7 +17,7 @@ type MockFile = {
   ownedByMe: boolean;
   size?: string;
   sha256Checksum?: string;
-  body?: string;
+  body?: Content;
 };
 const json = (o: unknown, status = 200) => MFResponse.json(o, { status });
 const reply = ({ body, ...file }: MockFile) => file;
@@ -50,8 +52,11 @@ export async function fixture(
     identity: "lab-account",
     refreshCount: 0,
     writes: 0,
+    badUploadLocation: false,
+    sessions: 0,
   };
   const codes = new Map<string, URL>();
+  const pending = new Map<string, { meta: MockFile; id?: string; url: URL; method: string }>();
   const mock = async (r: MFRequest): Promise<MFResponse> => {
     const u = new URL(r.url);
     if (u.href === "https://www.googleapis.com/oauth2/v3/certs") return json({ keys: [jwk] });
@@ -125,16 +130,49 @@ export async function fixture(
     }
     if (u.pathname.startsWith("/upload/")) {
       if (fake.rateLimited) return json({}, 429);
-      const boundary = r.headers.get("content-type")!.split("boundary=")[1];
-      const chunks = (await r.text()).split("--" + boundary);
-      const data = JSON.parse(chunks[1].split("\r\n\r\n")[1]);
-      const body = chunks[2].slice(chunks[2].indexOf("\r\n\r\n") + 4, -2);
-      const target = id ?? data.id;
+      let data: MockFile,
+        body: Content,
+        method = r.method,
+        requestId = id,
+        query = u.searchParams;
+      if (u.searchParams.get("uploadType") === "resumable") {
+        const key = randomId();
+        pending.set(key, { meta: (await r.json()) as MockFile, id, url: u, method });
+        fake.sessions++;
+        return new MFResponse(null, {
+          status: 200,
+          headers: {
+            location: fake.badUploadLocation
+              ? "https://wrong.invalid/"
+              : "https://www.googleapis.com/upload/drive/v3/files?upload_id=" + key,
+          },
+        });
+      }
+      if (method === "PUT") {
+        const req = pending.get(u.searchParams.get("upload_id")!);
+        if (!req) return json({}, 404);
+        data = req.meta;
+        requestId = req.id!;
+        method = req.method;
+        query = req.url.searchParams;
+        body = await r.arrayBuffer();
+      } else {
+        const boundary = r.headers.get("content-type")!.split("boundary=")[1];
+        const bytes = Buffer.from(await r.arrayBuffer());
+        const start = bytes.indexOf("\r\n\r\n") + 4;
+        const between = bytes.indexOf("\r\n--" + boundary, start);
+        const end = bytes.lastIndexOf("\r\n--" + boundary + "--");
+        data = JSON.parse(bytes.subarray(start, between).toString());
+        const payload = bytes.subarray(bytes.indexOf("\r\n\r\n", between) + 4, end);
+        body =
+          data.mimeType === "text/markdown" ? payload.toString("utf8") : new Uint8Array(payload).buffer;
+      }
+      const target = requestId ?? data.id;
       const prev = db.get(target);
-      if (prev && r.method === "POST") return json({}, 409);
-      if (r.method === "PATCH" && !prev) return json({}, 404);
-      const parents = u.searchParams.has("addParents")
-        ? [u.searchParams.get("addParents")!]
+      if (prev && method === "POST") return json({}, 409);
+      if (method === "PATCH" && !prev) return json({}, 404);
+      const parents = query.has("addParents")
+        ? [query.get("addParents")!]
         : (prev?.parents ?? data.parents);
       const file: MockFile = {
         ...data,
@@ -144,7 +182,7 @@ export async function fixture(
         trashed: false,
         version: String(Number(prev?.version ?? 0) + 1),
         body,
-        size: String(new TextEncoder().encode(body).length),
+        size: String(sizeOf(body)),
         sha256Checksum: await hash(body),
         parents,
       };
@@ -187,17 +225,30 @@ export async function fixture(
     });
   let mf = start();
   await mf.ready;
-  const dispatch = (path: string, body?: unknown, auth?: string, cookie?: string) =>
-    mf.dispatchFetch(publicOrigin + path, {
+  const dispatch = (
+    path: string,
+    body?: unknown,
+    auth?: string,
+    cookie?: string,
+    binaryHeader?: string,
+  ) => {
+    const upload =
+      path === "/v1/sync" && !binaryHeader && body
+        ? packet(body as import("../src/shared/protocol").Action)
+        : undefined;
+    const metadata = binaryHeader ?? upload?.header;
+    return mf.dispatchFetch(publicOrigin + path, {
       method: body ? "POST" : "GET",
       redirect: "manual",
-      body: body ? JSON.stringify(body) : undefined,
+      body: metadata ? (upload?.body ?? (body as ArrayBuffer)) : body ? JSON.stringify(body) : undefined,
       headers: {
-        "Content-Type": "application/json",
+        "Content-Type": metadata ? "application/octet-stream" : "application/json",
+        ...(metadata ? { [metaHeader]: metadata } : {}),
         ...(auth ? { authorization: "Bearer " + auth } : {}),
         ...(cookie ? { cookie } : {}),
       },
     });
+  };
   const issue = (google: URL) => {
     const code = randomId();
     codes.set(code, google);
@@ -247,11 +298,21 @@ export async function fixture(
     const { access } = (await session.json()) as { access: string };
     const api = async (body: unknown, status = 200) => {
       const res = await dispatch("/v1/sync", body, device + "." + access);
-      const data = (await res.json()) as Record<string, any>;
+      const data = (
+        res.headers.get("content-type") === "application/octet-stream"
+          ? { content: await res.arrayBuffer() }
+          : await res.json()
+      ) as Record<string, any>;
       assert.equal(res.status, status, JSON.stringify(data).slice(0, 160));
       return data;
     };
-    return { device, secret, api };
+    return {
+      device,
+      secret,
+      api,
+      raw: (data: ArrayBuffer, metadata: string) =>
+        dispatch("/v1/sync", data, device + "." + access, undefined, metadata),
+    };
   };
   return {
     db,

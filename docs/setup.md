@@ -1,10 +1,10 @@
-# 个人部署
+# 自行部署 Drive Vault Sync
 
-每个部署服务单个 Google 账号，各设备共用同一 Worker 和 OAuth 身份。没有默认公共服务。公开的仓库不含任何真实部署的账号、密钥或笔记。
+每份部署服务一个 Google 账号。通用插件不包含服务地址、账号、OAuth 客户端或密钥。每个部署者自主管理 Google 项目和 Cloudflare 资源。
 
-## 1 · 构建和首次部署
+## 1 · 部署空服务
 
-安装 Node.js 24 LTS。选择自己的唯一 Worker 名称，修改 `cloudflare.config.ts` 的 `worker.name`，不要覆盖现有服务。使用 Cloudflare CLI 登录到有 Workers 部署权限的账号，配置中已声明 SQLite 类型的 Durable Object。
+安装 Node.js 24 LTS，克隆代码，进入仓库根目录。如需不同服务名称，修改 `cloudflare.config.ts` 的 `worker.name`。确认账号内没有同名生产服务。配置中已包含 SQLite Durable Object。
 
 ```sh
 npm ci
@@ -15,56 +15,79 @@ npx cf deploy --prebuilt --mode production --dry-run
 npx cf deploy --prebuilt --mode production
 ```
 
-记录输出的 HTTPS 源地址，不能加路径或末尾斜线。打开 `/health` 应看到 `configured: false`。这时服务拒绝真实登录。当前配置关闭了请求日志和跟踪，避免回调地址中的授权码被记录。
+保存输出的 HTTPS 源地址。例如 `https://notes.example.org`。先在这个域名上打开 `/health`，未配置密钥时应显示 `configured: false`。项目默认关闭请求日志和跟踪以保护 OAuth 授权码。仅在本地回环测试时允许 HTTP。
 
-## 2 · 一次性设置 Google
+## 2 · 注册自己的 Google 客户端
 
-在独立的 Google Cloud 项目里启用 Google Drive API。配置 Google Auth Platform 的应用信息、支持邮箱、受众和开发者联系方式，阅读并自行确认适用政策。个人 Gmail 可先使用 External / Testing，把自己的账号加入测试用户列表。
+在独立 Google 项目中启用 Google Drive API，配置 Google Auth Platform。个人使用可选择 Google 提供的 Personal 模式（如新建项目支持），或选择 External。现有 External 应用不能直接改成 Personal。若使用 External，完成应用信息、支持邮箱和开发者联系方式，填写此部署的首页与 `/privacy`，根据自己的部署修改公开说明，阅读并确认适用政策。
 
-- Data Access 只选择 `openid`、`https://www.googleapis.com/auth/userinfo.email` 和 `https://www.googleapis.com/auth/drive.file`。
-- 创建 Web application 类型的 OAuth Client。唯一的 Authorized redirect URI 为 `https://你的域名/oauth/callback`，必须与 Worker 的 `APP_ORIGIN` 完全对应。
-- 不需要 JavaScript 来源、桌面回环端口或 API Key。此客户端只供普通笔记同步使用。未来的 AI 客户端应使用独立授权。
-- 下载 Web 客户端 JSON，保存在受保护位置。不要提交此文件或将密钥写入前端。Google 可能只提供一次下载机会。
+在 Data Access 中只申请 `openid`、`https://www.googleapis.com/auth/userinfo.email` 和 `https://www.googleapis.com/auth/drive.file`。新建 **Web application** 类型的 OAuth 客户端，不需要浏览器 JavaScript 来源、设备端口或 API Key。此客户端只服务普通同步。
 
-[Web OAuth 流程](https://developers.google.com/identity/protocols/oauth2/web-server) · [Drive 授权范围](https://developers.google.com/workspace/drive/api/guides/api-specific-auth) · [测试模式的刷新令牌有效期](https://developers.google.com/identity/protocols/oauth2#expiration)
+### 回调如何匹配
 
-## 3 · 加入 Worker Secrets
+插件填写 Worker 源地址，Google 登记的是对应的完整 HTTPS 回调地址。用户选择哪个服务，就用那个服务已登记的回调。客户端不能自行指定任意跳转目标。
 
-通过 Cloudflare 控制台或 CLI 导入下列五个加密绑定。CLI 的 JSON 文件应放在仓库外且只有当前用户可读。请勿把密钥放入命令行参数、代码、截图或日志。
-
-| 名称 | 内容 |
+| 插件内填写的服务地址 | Google Authorized redirect URI |
 | --- | --- |
-| APP_ORIGIN | Worker 的 HTTPS 源地址，不能有路径和末尾斜线 |
-| ALLOWED_EMAIL | 允许登录的 Google 主邮箱，仅一个账号 |
-| GOOGLE_CLIENT_ID | Web 客户端 JSON 中的 `web.client_id` |
-| GOOGLE_CLIENT_SECRET | 同一客户端的 `web.client_secret` |
-| WRAP_KEY | 单独生成的 32 字节随机值，以不带填充的 base64url 编码，保存在安全的密码管理器 |
+| `https://notes.example.org` | `https://notes.example.org/oauth/callback` |
+| `https://alternate.example.org` | `https://alternate.example.org/oauth/callback` |
 
-可以用下面的命令在个人终端中离线生成 WRAP_KEY，避免录屏或共享终端。后续部署保持密钥不变。更换它将导致已存刷新凭证无法解密，需要重新登录。
+也可以改用 `/google/complete` 之类的自定义路径。多个域名需要同时指向这一份 Worker，在同一 Google 客户端逐个精确登记并使用相同的路径。不要用通配符、查询串、片段、外部跳转页或保留的 API 路径。一次登录从发起到兑换都固定同一个源地址和回调。浏览器最终通过插件动作返回发起登录的本地库。授权密钥不会经过 Obsidian URI。
 
-```sh
-node -e 'console.log(require("node:crypto").randomBytes(32).toString("base64url"))'
-```
+### 长期授权
 
-若需批量部署，准备权限为 600 的仓库外 JSON 对象，键名与表中相同。将路径放在 `SYNC_SECRETS_FILE` 环境变量中。
+External 的 Testing 状态会导致涉及 Drive 的测试授权约 7 天过期。要长期运行，在 Audience 页确认满足发布要求后选择 Publish app，检查状态变为 In production。生产状态下，其他账号也能看到 Google 授权页面。服务端以已验证的唯一主邮箱及绑定的 Google `sub` 控制实际访问，拒绝未授权账号。Personal 模式由 Google 自身限制为创建者账号，不能用现有 External 项目直接切换。
 
-```sh
-npx cf deploy --prebuilt --mode production --secrets-file "$SYNC_SECRETS_FILE" --dry-run
-npx cf deploy --prebuilt --mode production --secrets-file "$SYNC_SECRETS_FILE"
-```
+切换后请在一台已连接的设备点击「重新登录」，授权新的离线访问。已有设备共用服务端 Google 授权，不需要逐台重连。撤回授权、长期不使用、管理员限制等情况仍可能要求重新登录。正常设备在使用中会续期，单台设备连续 90 天不使用后应重新登录。
 
-`/health` 应返回 `configured: true`，这只代表配置项齐全。还需在插件中完成登录并确认真实文件可上传与下载。不要在包含真实密钥的环境中运行来自不可信分支的构建。
+[Google 受众和发布状态](https://support.google.com/cloud/answer/15549945?hl=en) · [OAuth 令牌有效期](https://developers.google.com/identity/protocols/oauth2#expiration) · [Web OAuth](https://developers.google.com/identity/protocols/oauth2/web-server) · [Drive 权限](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)
 
-## 4 · 安装和验证
+## 3 · 配置 Worker Secrets
 
-在新本地库建立 `.obsidian/plugins/drive-vault-sync/`，仅复制 `dist/plugin` 中的 `manifest.json`、`main.js` 和 `styles.css`。在设置中启用插件，填写自己部署的服务地址并登录。应用和插件版本应满足 manifest 要求。
+### 新建服务
 
-也可构建带预置服务地址的私人测试包。请把示例域名替换为实际服务。`LAB_ONLY=1` 将插件限制在名为 `DriveSyncLab` 的本地库和同名云端库，适合新设备验证。
+下载 Google Web 客户端 JSON，保存在仓库之外。以下命令在本机读取该文件，交互询问唯一允许的主邮箱与完整回调地址，校验已登记的 URI，生成独立随机加密密钥。除了文件路径，无须复制凭证。它只创建 `.local/first-deploy.json`，文件权限为 600，已排除在 Git 之外，不会覆盖同名文件。不要用它升级现有实例或提交输出文件。
 
 ```sh
-SYNC_ORIGIN=https://sync.example.org LAB_ONLY=1 npm run build
+npm run setup:secrets
+npx cf deploy --prebuilt --mode production --secrets-file .local/first-deploy.json --dry-run
+npx cf deploy --prebuilt --mode production --secrets-file .local/first-deploy.json
 ```
 
-手机上可将已装插件但未登录的空库打包，用文件 App 解压到「我的 iPhone / Obsidian」，保留隐藏的 `.obsidian` 目录。也可使用 Finder 文件共享。首次打开需确认库来源并启用插件。请勿复制其他设备的 `data.json` 或凭证。
+安全保管初始设置与原始客户端 JSON。生产环境避免长时间留存明文副本。可以使用 Cloudflare 控制台手动设置以下变量，或由密码管理工具生成批量导入文件。请勿将秘密放在命令行参数、公开仓库、截图或错误报告中。
 
-测试顺序为首台设备建库、第二台空库加入、互相更新同一篇、两端离线冲突和撤销一台设备。切勿在公开仓库中附带私人部署的密钥文件或登录后的整个库。
+| 名称 | 用途 |
+| --- | --- |
+| `APP_ORIGIN` | 服务主源地址，包含 HTTPS 协议，不含路径 |
+| `ADDITIONAL_ORIGINS` | 可选。备用源地址以逗号分隔，含主域名在内总计最多 10 个 |
+| `OAUTH_CALLBACK_PATH` | 可选。默认 `/oauth/callback`，与 Google 登记的路径一致 |
+| `ALLOWED_EMAIL` | 唯一允许登录的 Google 主邮箱 |
+| `ALLOWED_SUB_SHA256` | 可选。额外锁定既有所有者，在首次成功登录并核实个人账号后，把本机插件 `data.json` 的 `account` 摘要作为私有绑定。不要公开该值 |
+| `GOOGLE_CLIENT_ID` 和 `GOOGLE_CLIENT_SECRET` | 此部署的 Web OAuth 应用凭证 |
+| `WRAP_KEY` | 独立 32 字节随机值的无填充 base64url 编码。升级时切勿更换 |
+| `GRANT_REVISION` | 可选。更换短期测试授权时设为一个新的固定标识。下次登录必须取得并实际刷新新令牌才会提交替换。请勿每次部署都改动它 |
+
+### 升级已有服务
+
+保留原来的 Worker 名称、Durable Object 类和密钥。先编译并预览变更，再部署。不要再次生成 `WRAP_KEY`。
+
+```sh
+npm ci
+npm run verify
+npx cf deploy --prebuilt --mode production --dry-run
+npx cf deploy --prebuilt --mode production
+```
+
+部署后 `/health` 应显示 `configured: true`，还需要真实登录和文件收发验证。旧版客户端只看到 Markdown，启用附件需要新客户端。更换服务域名时，先在 Google 和 Worker 登记新旧地址，在新地址使用空白本地库重新登录，确认同步后再停用旧地址。不要复制旧设备的插件状态或登录凭证。
+
+## 4 · 安装客户端
+
+将 `dist/plugin` 中的 `manifest.json`、`main.js`、`styles.css` 放到新本地库的 `.obsidian/plugins/drive-vault-sync/`。只在信任来源后启用插件。通用版填写自己部署的 HTTPS 地址，选择同一个账号。建议在「查看设备」下把两台 Mac 分别命名。
+
+可选的私人构建允许预填服务地址。`LAB_ONLY=1` 仅允许名为 `DriveSyncLab` 的本地库和同名云端库，适合隔离验证。通用构建不设置这两个环境变量。
+
+```sh
+SYNC_ORIGIN=https://notes.example.org LAB_ONLY=1 npm run build
+```
+
+iPhone 可使用 Finder 文件共享或文件 App，将预装插件但尚未登录的空白库放到「我的 iPhone / Obsidian」，保留隐藏目录。新设备选择现有云端库时，本地同步范围必须为空。正式使用前先验证两端接收、并发冲突和重要附件。

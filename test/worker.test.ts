@@ -31,6 +31,11 @@ test("two clients, pagination, update, rename, duplicate request, conflicts, sco
   const a = await lab.connect();
   lab.fake.skipRefresh = true;
   const b = await lab.connect();
+  await a.api({ kind: "renameDevice", name: "Mac A" });
+  await b.api({ kind: "renameDevice", name: "Mac B" });
+  const views = await a.api({ kind: "devices" });
+  assert.equal(views.devices.find((d: { current: boolean }) => d.current).name, "Mac A");
+  assert.equal(views.devices.find((d: { current: boolean }) => !d.current).name, "Mac B");
   const library = (await a.api({ kind: "createLibrary", name: "Lab", opId: randomId() })).library.id;
   assert.equal((await b.api({ kind: "libraries" })).libraries[0].id, library);
   const submit = (text: string, path = "a/b/云笔记.md", base = null) => ({

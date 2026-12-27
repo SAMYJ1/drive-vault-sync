@@ -1,3 +1,4 @@
+import { isNote } from "../shared/content";
 import { App, Modal, Notice, Platform, Plugin, PluginSettingTab, Setting, TFile } from "obsidian";
 import {
   SyncError,
@@ -18,6 +19,8 @@ const secretID = "drive-vault-sync-device",
 const testName = "DriveSyncLab";
 type PendingLogin = { tx: string; origin: string; verifier: string; until: number };
 type Settings = {
+  attachments?: boolean;
+  deviceName?: string;
   origin: string;
   auto: boolean;
   account?: string;
@@ -64,6 +67,7 @@ class VaultPlugin extends Plugin {
   client?: Client;
   choices: Library[] = [];
   devices: Device[] = [];
+  grant?: { renewed?: number; expiresAt?: number; needsLogin?: boolean };
   message = "尚未连接";
   running = false;
   private alive = true;
@@ -100,7 +104,13 @@ class VaultPlugin extends Plugin {
   async onload() {
     const stored = (await this.loadData()) as Settings | null;
     this.prefs = stored ?? { origin: __ORIGIN__, state: emptyState(), auto: true, dirty: false };
-    this.disk = new ObsidianDisk(this.app, () => this.alive);
+    // A general upgrade must not start uploading existing attachments silently.
+    this.prefs.attachments ??= !stored || this.lab;
+    this.disk = new ObsidianDisk(
+      this.app,
+      () => this.alive,
+      () => !!this.prefs.attachments,
+    );
     if (this.lab && this.app.vault.getName() !== testName) {
       new Notice("测试版仅能在 DriveSyncLab 测试库启用，未读取或同步本库。");
       this.disabled = true;
@@ -171,6 +181,11 @@ class VaultPlugin extends Plugin {
     this.ribbon?.setAttribute("aria-label", "Drive · " + text);
     this.tab?.update();
   }
+  summary() {
+    const entries = Object.values(this.prefs.state.records);
+    const notes = entries.filter((x) => isNote(x.path)).length;
+    return notes + " 篇笔记 · " + (entries.length - notes) + " 个附件";
+  }
   showStatus() {
     const modal = new Modal(this.app);
     modal.titleEl.setText("Drive Vault Sync");
@@ -236,6 +251,7 @@ class VaultPlugin extends Plugin {
     void this.sync();
   }
   private changed(path: string, force = false) {
+    this.disk.invalidate(force ? undefined : path);
     if (!this.ready || !this.prefs.library || !this.alive || (!force && !this.disk.accepts(path))) return;
     this.generation++;
     this.dirtyAt ||= Date.now();
@@ -253,7 +269,7 @@ class VaultPlugin extends Plugin {
   }
   manual() {
     if (!this.client || !this.prefs.library) {
-      new Notice("请在 Drive Vault Sync 设置中登录并选择测试库");
+      new Notice("请在 Drive Vault Sync 设置中登录并选择云端库");
       return;
     }
     void this.sync(true);
@@ -272,9 +288,10 @@ class VaultPlugin extends Plugin {
     this.status("同步中…");
     try {
       ensure(this.client.identity?.account === this.prefs.account, "wrong_account");
+      if (manual) this.disk.invalidate();
       const report = await new Engine(
         this.disk,
-        this.client.remote(this.prefs.library),
+        this.client.remote(this.prefs.library, this.prefs.attachments),
         this.prefs.state,
         () => this.persist(),
       ).sync();
@@ -289,8 +306,8 @@ class VaultPlugin extends Plugin {
       else if (this.prefs.state.conflicts.length)
         this.status("已保留 " + this.prefs.state.conflicts.length + " 份冲突副本");
       else if (changed) this.status("已处理更改，等待复查");
-      else if (report.sent) this.status("已上传到 Drive · " + report.sent + " 篇");
-      else if (report.received) this.status("已下载 " + report.received + " 篇");
+      else if (report.sent) this.status("已上传到 Drive · " + report.sent + " 个文件");
+      else if (report.received) this.status("已下载 " + report.received + " 个文件");
       else this.status("已检查 · " + new Date().toLocaleTimeString());
       if (report.conflicts) new Notice("检测到同时修改，已在笔记库中保留冲突副本。");
       if (
@@ -325,8 +342,10 @@ class VaultPlugin extends Plugin {
     this.prefs.origin = origin;
     await this.persist();
     const flow = await new Client(origin).begin(
-      Platform.isIosApp ? "iPhone / iPad" : Platform.isMacOS ? "Mac" : "Obsidian",
+      this.prefs.deviceName?.trim() ||
+        (Platform.isIosApp ? "iPhone / iPad" : Platform.isMacOS ? "Mac" : "Obsidian"),
       this.app.vault.getName(),
+      !!this.client,
     );
     this.storage.setSecret(loginID, JSON.stringify(flow));
     this.status("在浏览器中完成 Google 登录");
@@ -348,6 +367,8 @@ class VaultPlugin extends Plugin {
       this.storage.setSecret(secretID, JSON.stringify({ ...identity, origin: flow.origin }));
       this.prefs.account = identity.account;
       this.client = new Client(flow.origin, identity);
+      this.devices = [];
+      this.grant = undefined;
       this.failures = 0;
       this.retryAfter = 0;
       await this.persist();
@@ -371,7 +392,7 @@ class VaultPlugin extends Plugin {
       const existing = this.choices[0];
       this.confirm(
         existing ? "连接测试库" : "建立测试库",
-        "仅在 DriveSyncLab 内同步可见 Markdown 笔记。",
+        "仅在 DriveSyncLab 内同步笔记和支持的附件。",
         "继续",
         () => this.connect(existing, testName),
       );
@@ -401,7 +422,12 @@ class VaultPlugin extends Plugin {
   }
   async loadDevices() {
     ensure(this.client, "login_required");
-    this.devices = (await this.client.api<{ devices: Device[] }>({ kind: "devices" })).devices;
+    const info = await this.client.api<{
+      devices: Device[];
+      grant?: { renewed?: number; expiresAt?: number; needsLogin?: boolean };
+    }>({ kind: "devices" });
+    this.devices = info.devices;
+    this.grant = info.grant;
     this.tab.redraw();
   }
   async revoke(id?: string, all = false) {
@@ -420,6 +446,7 @@ class VaultPlugin extends Plugin {
     this.storage.setSecret(loginID, "");
     this.client = undefined;
     this.devices = [];
+    this.grant = undefined;
     this.choices = [];
     this.status("本机已退出，笔记保留");
     this.tab.redraw();
@@ -460,7 +487,32 @@ class SyncTab extends PluginSettingTab {
         cls: "dvs-muted",
         text: "仅限 DriveSyncLab 测试库。不会导入旧库或自动删除文件。",
       });
+    new Setting(el)
+      .setName("同步附件")
+      .setDesc("图片、PDF、文档和音视频等，每个最大 24 MiB。关闭后保留两端已有文件。")
+      .addToggle((t) =>
+        t
+          .setValue(!!p.prefs.attachments)
+          .setDisabled(p.running)
+          .onChange(async (value) => {
+            p.prefs.attachments = value;
+            p.disk.invalidate();
+            await p.persist();
+            if (p.client && p.prefs.library && p.prefs.auto) p.manual();
+          }),
+      );
     if (!p.client) {
+      new Setting(el)
+        .setName("设备名称")
+        .setDesc("可选，便于区分不同的 Mac。")
+        .addText((t) =>
+          t
+            .setValue(p.prefs.deviceName ?? "")
+            .setPlaceholder(Platform.isMobile ? "iPhone" : "Mac")
+            .onChange((v) => {
+              p.prefs.deviceName = v.slice(0, 48);
+            }),
+        );
       if (!p.lab && !p.prefs.account)
         new Setting(el)
           .setName("同步服务")
@@ -521,7 +573,7 @@ class SyncTab extends PluginSettingTab {
               .onClick(() =>
                 p.confirm(
                   "新建云端库",
-                  name + " · 将上传当前库中 " + p.disk.paths().length + " 篇 Markdown。",
+                  name + " · 将上传当前库中 " + p.disk.paths().length + " 个文件。",
                   "创建并同步",
                   () => p.connect(undefined, name),
                 ),
@@ -531,7 +583,7 @@ class SyncTab extends PluginSettingTab {
       } else {
         new Setting(el)
           .setName(p.prefs.library.name)
-          .setDesc("本机记录 " + Object.keys(p.prefs.state.records).length + " 篇")
+          .setDesc(p.summary())
           .addButton((b) =>
             b
               .setCta()
@@ -554,10 +606,42 @@ class SyncTab extends PluginSettingTab {
       new Setting(el)
         .setName("已登录设备")
         .addButton((b) => b.setButtonText("查看设备").onClick(() => p.action(() => p.loadDevices())));
+      if (p.grant?.renewed)
+        el.createDiv({
+          cls: "dvs-muted",
+          text:
+            "Google 授权已更新 · " +
+            new Date(p.grant.renewed).toLocaleString() +
+            (p.grant.expiresAt ? " · 到期 " + new Date(p.grant.expiresAt).toLocaleDateString() : ""),
+        });
+      if (p.grant?.needsLogin)
+        el.createDiv({ cls: "dvs-warning", text: "请在一台设备上重新登录，以更新 Google 授权。" });
+      if (p.devices.length) {
+        let label = p.devices.find((x) => x.current)?.name ?? "";
+        new Setting(el)
+          .setName("本机名称")
+          .setDesc("给两台 Mac 取不同名字，方便识别和单独撤销。")
+          .addText((t) =>
+            t.setValue(label).onChange((v) => {
+              label = v.trim();
+            }),
+          )
+          .addButton((b) =>
+            b.setButtonText("保存").onClick(() =>
+              p.action(async () => {
+                ensure(label.length > 0 && label.length <= 48, "bad_device_name");
+                await p.client!.api({ kind: "renameDevice", name: label });
+                p.prefs.deviceName = label;
+                await p.persist();
+                await p.loadDevices();
+              }),
+            ),
+          );
+      }
       for (const d of p.devices)
         new Setting(el)
           .setName(d.name + (d.current ? " · 本机" : ""))
-          .setDesc("设备 " + d.id.slice(0, 6) + " · 到期 " + new Date(d.expires).toLocaleDateString())
+          .setDesc("设备 " + d.id.slice(0, 6) + " · 闲置 90 天后需重新登录")
           .addButton((b) =>
             b
               .setButtonText("撤销")
@@ -588,7 +672,7 @@ class SyncTab extends PluginSettingTab {
     }
     el.createEl("p", {
       cls: "dvs-muted",
-      text: "只同步普通 .md 文件，单篇最大 1 MiB。隐藏目录和 _Local 不同步。笔记正文经 Worker 传输，保存在 Google Drive，未使用端到端加密。",
+      text: "Markdown 每篇最大 1 MiB。隐藏目录和 _Local 不同步。笔记与附件经 Worker 传输，保存在 Google Drive，未使用端到端加密。",
     });
     el.createEl("small", { text: "Drive Vault Sync " + __VERSION__ });
   }

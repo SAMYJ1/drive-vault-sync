@@ -12,5 +12,5 @@
     "noFallthroughCasesInSwitch": true,
     "useUnknownInCatchVariables": true
   },
-  "include": ["src/**/*.ts", "test/**/*.ts", "cloudflare.config.ts"]
+  "include": ["src/**/*.ts", "test/**/*.ts", "scripts/*.ts", "cloudflare.config.ts"]
 }

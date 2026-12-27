@@ -36,11 +36,15 @@ const server = createServer(async (req, res) => {
     for await (const part of req) parts.push(part);
     const r = await lab.dispatch(
       req.url,
-      JSON.parse(Buffer.concat(parts).toString()),
+      req.headers["x-dvs-file"]
+        ? new Uint8Array(Buffer.concat(parts)).buffer
+        : JSON.parse(Buffer.concat(parts).toString()),
       req.headers.authorization?.slice(7),
+      undefined,
+      req.headers["x-dvs-file"],
     );
-    res.writeHead(r.status, { "content-type": "application/json" });
-    res.end(await r.text());
+    res.writeHead(r.status, { "content-type": r.headers.get("content-type") });
+    res.end(Buffer.from(await r.arrayBuffer()));
   } catch (e) {
     console.error(String(e).slice(0, 160));
     res.writeHead(500);
@@ -165,6 +169,30 @@ try {
     for (const side of ["A", "B"]) assert.equal(fs.readFileSync(join(vault(side), x.name), "utf8"), x.body);
   }
   console.log("DUAL-CONFLICT PASS");
+  flag("A", "assets");
+  const first = await poll("A", "assets");
+  flag("B", "assets");
+  const second = await poll("B", "assets");
+  assert.deepEqual(first.data, second.data);
+  assert.equal(first.data.length, 12);
+  both("changeImage");
+  for (const side of ["A", "B"]) await poll(side, "edited");
+  // Two actual plugin instances upload different byte sequences from the same base.
+  both("race");
+  for (const side of ["A", "B"]) await poll(side, "race");
+  for (const stage of ["reconcile", "verifyImage"]) {
+    both(stage);
+    for (const side of ["A", "B"]) await poll(side, stage);
+  }
+  const assets = () => [...lab.db.values()].filter((x) => x.name.endsWith(".png"));
+  assert.equal(assets().length, 2);
+  assert.equal(new Set(assets().map((x) => x.sha256Checksum)).size, 2);
+  for (const asset of assets())
+    for (const side of ["A", "B"]) {
+      const bytes = fs.readFileSync(join(vault(side), "媒体", asset.name));
+      assert.deepEqual(bytes, Buffer.from(asset.body));
+    }
+  console.log("DUAL-ATTACHMENT PASS");
   const mobile = await lab.connect();
   await mobile.api({
     kind: "write",
