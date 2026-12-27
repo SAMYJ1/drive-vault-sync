@@ -2,12 +2,12 @@
 
 A self-hosted Obsidian plugin for Markdown and attachments on desktop and mobile. Each operator runs their own Cloudflare Worker with an independent Google OAuth client. There is no shared login service or hard-coded personal account in the generic build.
 
-**0.2.0 · 个人自托管版**　iPhone、Mac 和其他设备分别登录同一 Google 账号，同步到自己的私有 Drive 目录。电脑不用常开。每个服务只允许一个账号，任意数量的设备可以分别登录和撤销。
+**0.2.0 · 个人自托管版**　iPhone、Mac 和其他设备分别登录同一 Google 账号，同步到自己的私有 Drive 目录。电脑不用常开。每个服务只允许一个账号，多台设备可以分别登录和撤销。
 
 ## 快速开始
 
 1. 服务维护者按[部署指南](docs/setup.md)创建一个 Worker 和自己的 Google Web OAuth 客户端。应用密钥只交给自有部署。
-2. 从仓库构建插件或使用通用包。在新本地库中启用插件，填写服务的 HTTPS 地址，点「使用 Google 登录」。授权后点「返回 Obsidian」。插件本身不要求 API Key、Secret 或配对码。
+2. 从仓库构建插件或下载[通用安装包](https://github.com/SAMYJ1/drive-vault-sync/releases/latest)。在新本地库中启用插件，填写服务的 HTTPS 地址，点「使用 Google 登录」。授权后点「返回 Obsidian」。插件本身不要求 API Key、Secret 或配对码。
 3. 第一台设备在插件里新建私有云端库。其他设备各建空白库，登录同一账号，选择刚才创建的云端库。建议分别使用「MacBook」「Mac mini」等名称，方便撤销设备。
 4. 先用一篇带图片的测试笔记验证两端的上传和下载。正式资料需独立备份。同一目录不要同时使用 iCloud、Obsidian Sync 或其他同步工具。
 
@@ -33,7 +33,7 @@ npm ci
 npm run verify
 ```
 
-通用客户端在 `dist/plugin/`，Worker 的构建产物在 `.cloudflare/output/v1/`。使用 `npm run setup:secrets` 可为全新部署生成本地配置。支持独立域名、已登记的备用域名和自定义 OAuth 回调路径，详见[部署指南](docs/setup.md)。
+使用 `npm run build:public` 可忽略私人预设并生成无绑定的通用包。通用客户端在 `dist/plugin/`，Worker 的构建产物在 `.cloudflare/output/v1/`。使用 `npm run setup:secrets` 可为全新部署生成本地配置。支持独立域名、已登记的备用域名和自定义 OAuth 回调路径，详见[部署指南](docs/setup.md)。
 
 `npm test` 在本地 workerd 中使用 SQLite Durable Object 和模拟 Google 服务，不需要真实账号。Mac 还可以运行 `npm run test:mac`，使用两个隔离的 Obsidian 实例验证冲突、附件和自动同步。详见[测试说明](docs/verification.md)。
 

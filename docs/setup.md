@@ -82,7 +82,7 @@ npx cf deploy --prebuilt --mode production
 
 ## 4 · 安装客户端
 
-将 `dist/plugin` 中的 `manifest.json`、`main.js`、`styles.css` 放到新本地库的 `.obsidian/plugins/drive-vault-sync/`。只在信任来源后启用插件。通用版填写自己部署的 HTTPS 地址，选择同一个账号。建议在「查看设备」下把两台 Mac 分别命名。
+将 `dist/plugin` 中的 `manifest.json`、`main.js`、`styles.css` 放到新本地库的 `.obsidian/plugins/drive-vault-sync/`。发行版提供的 LICENSE 也应随插件保留。只在信任来源后启用插件。通用版填写自己部署的 HTTPS 地址，选择同一个账号。建议在「查看设备」下把两台 Mac 分别命名。
 
 可选的私人构建允许预填服务地址。`LAB_ONLY=1` 仅允许名为 `DriveSyncLab` 的本地库和同名云端库，适合隔离验证。通用构建不设置这两个环境变量。
 

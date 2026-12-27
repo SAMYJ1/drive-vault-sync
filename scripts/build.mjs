@@ -1,5 +1,5 @@
 import { build } from "esbuild";
-import { readFile, mkdir, writeFile, copyFile } from "node:fs/promises";
+import { readFile, mkdir, copyFile } from "node:fs/promises";
 import {
   cleanBuildOutputDir,
   getWorkerBundleDir,
@@ -10,7 +10,11 @@ import {
 import { WorkerConfigSchema } from "@cloudflare/config";
 import config from "../cloudflare.config.ts";
 const root = process.cwd();
-const origin = process.env.SYNC_ORIGIN || "";
+const generic = process.argv.includes("--public");
+const origin = generic ? "" : process.env.SYNC_ORIGIN || "";
+const labOnly = !generic && process.env.LAB_ONLY === "1";
+if (labOnly && !origin) throw Error("LAB_ONLY requires SYNC_ORIGIN");
+const notice = await readFile("LICENSE", "utf8");
 if (origin && (!origin.startsWith("https://") || new URL(origin).origin !== origin))
   throw Error("SYNC_ORIGIN must be a bare HTTPS origin");
 const manifest = JSON.parse(await readFile("manifest.json", "utf8"));
@@ -28,13 +32,14 @@ await copyFile("LICENSE", "dist/plugin/LICENSE");
 await build({
   ...shared,
   format: "cjs",
+  banner: { js: "/*!\n" + notice.trim() + "\n*/" },
   entryPoints: ["src/plugin/main.ts"],
   outfile: "dist/plugin/main.js",
   external: ["obsidian"],
   define: {
     ...shared.define,
     __ORIGIN__: JSON.stringify(origin),
-    __LAB_ONLY__: JSON.stringify(process.env.LAB_ONLY === "1"),
+    __LAB_ONLY__: JSON.stringify(labOnly),
   },
 });
 await cleanBuildOutputDir(root);
