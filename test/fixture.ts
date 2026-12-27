@@ -20,7 +20,11 @@ type MockFile = {
 const json = (o: unknown, status = 200) => MFResponse.json(o, { status });
 const reply = ({ body, ...file }: MockFile) => file;
 const scope = "https://www.googleapis.com/auth/drive.file";
-export async function fixture(persist?: string, publicOrigin = "https://lab.invalid") {
+export async function fixture(
+  persist?: string,
+  publicOrigin = "https://lab.invalid",
+  deployment: Record<string, string> = {},
+) {
   const keys = await generateKeyPair("RS256", { extractable: true });
   const jwk = { ...(await exportJWK(keys.publicKey)), kid: "local", alg: "RS256", use: "sig" };
   const env = {
@@ -29,6 +33,7 @@ export async function fixture(persist?: string, publicOrigin = "https://lab.inva
     WRAP_KEY: randomId(),
     GOOGLE_CLIENT_ID: "test-client",
     GOOGLE_CLIENT_SECRET: randomId(),
+    ...deployment,
   };
   const db = new Map<string, MockFile>();
   const fake = {
@@ -42,6 +47,8 @@ export async function fixture(persist?: string, publicOrigin = "https://lab.inva
     revoked: false,
     replaceEmail: "",
     skipRefresh: false,
+    identity: "lab-account",
+    refreshCount: 0,
     writes: 0,
   };
   const codes = new Map<string, URL>();
@@ -57,6 +64,7 @@ export async function fixture(persist?: string, publicOrigin = "https://lab.inva
       if (p.get("client_id") !== "test-client" || p.get("client_secret") !== env.GOOGLE_CLIENT_SECRET)
         return json({ error: "invalid_client" }, 400);
       if (p.get("grant_type") === "refresh_token") {
+        fake.refreshCount++;
         if (fake.revoked || p.get("refresh_token") !== "lab-refresh")
           return json({ error: "invalid_grant" }, 400);
         return json({ access_token: "lab-access", expires_in: 3600, scope });
@@ -76,7 +84,7 @@ export async function fixture(persist?: string, publicOrigin = "https://lab.inva
         nonce: auth.searchParams.get("nonce"),
       })
         .setProtectedHeader({ alg: "RS256", kid: "local" })
-        .setSubject("lab-account")
+        .setSubject(fake.identity)
         .setAudience("test-client")
         .setIssuer("https://accounts.google.com")
         .setIssuedAt()
@@ -193,7 +201,13 @@ export async function fixture(persist?: string, publicOrigin = "https://lab.inva
   const issue = (google: URL) => {
     const code = randomId();
     codes.set(code, google);
-    return "/oauth/callback?state=" + google.searchParams.get("state") + "&code=" + code;
+    return (
+      (deployment.OAUTH_CALLBACK_PATH ?? "/oauth/callback") +
+      "?state=" +
+      google.searchParams.get("state") +
+      "&code=" +
+      code
+    );
   };
   const browser = async (tx: string, wrongCookie = false) => {
     const open = await dispatch("/oauth/start?tx=" + tx);
@@ -241,6 +255,19 @@ export async function fixture(persist?: string, publicOrigin = "https://lab.inva
   };
   return {
     db,
+    deploy: async (bindings: Record<string, string>) => {
+      await mf.dispose();
+      Object.assign(env, bindings);
+      mf = start();
+      await mf.ready;
+    },
+    visit: (origin: string, path: string, body?: unknown) =>
+      mf.dispatchFetch(origin + path, {
+        method: body ? "POST" : "GET",
+        redirect: "manual",
+        headers: { "Content-Type": "application/json" },
+        body: body ? JSON.stringify(body) : undefined,
+      }),
     fake,
     dispatch,
     finishTab: (fields: Record<string, string>, origin: string) =>

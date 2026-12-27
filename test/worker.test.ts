@@ -191,3 +191,77 @@ test("Safari can finish in the initiating tab without a redirect cookie, but a c
   assert.equal((await finish(proof)).status, 410);
   assert.equal((await lab.dispatch("/v1/exchange", { tx, ticket, verifier })).status, 200);
 });
+test("self-hosting supports only administrator-registered callback origins and paths", async (t) => {
+  const { challenge } = await import("../src/shared/protocol");
+  const { boundCallback } = await import("../src/worker/origins");
+  const site = {
+    APP_ORIGIN: "https://one.invalid",
+    ADDITIONAL_ORIGINS: "https://two.invalid",
+    OAUTH_CALLBACK_PATH: "/google/complete",
+  };
+  assert.equal(boundCallback(site, "https://two.invalid"), "https://two.invalid/google/complete");
+  for (const bad of [
+    "//bad.invalid/return",
+    "/oauth/start",
+    "/a/..",
+    "/v1/sync",
+    "/a?q=b",
+    "https://bad.invalid",
+  ])
+    assert.equal(boundCallback({ ...site, OAUTH_CALLBACK_PATH: bad }, site.APP_ORIGIN), undefined);
+  const lab = await fixture(undefined, site.APP_ORIGIN, site);
+  t.after(() => lab.dispose());
+  const body = {
+    vault: "Demo",
+    deviceName: "Mac B",
+    challenge: await challenge(randomId()),
+    redirect_uri: "https://other.invalid/cb",
+  };
+  assert.equal((await lab.visit("https://other.invalid", "/v1/login", body)).status, 503);
+  assert.equal((await lab.visit(site.APP_ORIGIN, "/oauth/callback")).status, 404);
+  const { tx } = (await (await lab.visit(site.ADDITIONAL_ORIGINS, "/v1/login", body)).json()) as {
+    tx: string;
+  };
+  assert.equal((await lab.visit(site.APP_ORIGIN, "/oauth/start?tx=" + tx)).status, 410);
+  const open = await lab.visit(site.ADDITIONAL_ORIGINS, "/oauth/start?tx=" + tx);
+  assert.equal(
+    new URL(open.headers.get("location")!).searchParams.get("redirect_uri"),
+    site.ADDITIONAL_ORIGINS + site.OAUTH_CALLBACK_PATH,
+  );
+  const own = await lab.connect();
+  assert.equal((await own.api({ kind: "devices" })).devices.length, 1);
+});
+test("verified email alone cannot impersonate the pinned Google account", async (t) => {
+  const { hash } = await import("../src/shared/protocol");
+  const lab = await fixture(undefined, undefined, { ALLOWED_SUB_SHA256: await hash("lab-account") });
+  t.after(() => lab.dispose());
+  lab.fake.identity = "another-google-account";
+  assert.equal((await lab.browser((await lab.begin()).tx)).status, 403);
+  lab.fake.identity = "lab-account";
+  const a = await lab.connect();
+  assert.equal((await a.api({ kind: "devices" })).devices.length, 1);
+});
+test("production transition needs a fresh offline grant and preserves other device sessions", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "dvs-auth-"));
+  const lab = await fixture(dir);
+  t.after(async () => {
+    await lab.dispose();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const a = await lab.connect();
+  const first = await a.api({ kind: "devices" });
+  await lab.deploy({ GRANT_REVISION: "production-one" });
+  assert.equal((await a.api({ kind: "devices" })).grant.needsLogin, true);
+  lab.fake.skipRefresh = true;
+  assert.equal((await lab.browser((await lab.begin()).tx)).status, 403);
+  lab.fake.skipRefresh = false;
+  const b = await lab.connect();
+  assert.equal(lab.fake.refreshCount, 2);
+  const second = await a.api({ kind: "devices" });
+  assert.equal(second.devices.length, 2);
+  assert(second.grant.renewed >= first.grant.renewed && !second.grant.needsLogin);
+  assert.deepEqual((await b.api({ kind: "libraries" })).libraries, []);
+  lab.fake.skipRefresh = true;
+  await lab.connect();
+  assert.equal((await a.api({ kind: "devices" })).devices.length, 3);
+});

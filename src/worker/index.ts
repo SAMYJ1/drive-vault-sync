@@ -24,10 +24,14 @@ import {
   type Secrets,
 } from "./google";
 import { landing, page, redirect, response, tabStart, tabReturn } from "./page";
+import { boundCallback, callbackPath } from "./origins";
 import { Drive } from "./drive";
 
 type Env = Secrets & { COORDINATORS?: DurableObjectNamespace<VaultCoordinator> };
 type Flow = {
+  redirectUri: string;
+  grantRevision: string;
+  consent: boolean;
   challenge: string;
   deviceName: string;
   vault: string;
@@ -40,7 +44,15 @@ type Flow = {
   ticket?: string;
   grant?: string;
 };
-type Owner = { sub: string; email: string; token: string; needsLogin?: boolean };
+type Owner = {
+  sub: string;
+  email: string;
+  token: string;
+  needsLogin?: boolean;
+  revision?: string;
+  refreshedAt?: number;
+  expiresAt?: number;
+};
 type Session = {
   id: string;
   name: string;
@@ -127,9 +139,15 @@ export class VaultCoordinator extends DurableObject<Env> {
     });
   }
   private async handle(req: Request) {
-    const { pathname: p, searchParams: q } = new URL(req.url);
+    const { pathname: p, searchParams: q, origin } = new URL(req.url);
+    const callback = callbackPath(this.env);
+    const redirectUri = boundCallback(this.env, origin);
+    ensure(redirectUri, "unapproved_origin", 403);
+    const revision = this.env.GRANT_REVISION ?? "";
     this.sql.exec("DELETE FROM state WHERE expires IS NOT NULL AND expires<=?", Date.now());
     const owner = this.get<Owner>("owner");
+    if (owner && this.env.ALLOWED_SUB_SHA256)
+      ensure((await hash(owner.sub)) === this.env.ALLOWED_SUB_SHA256, "account_denied", 403);
     if (p === "/v1/login") {
       const b = await readJSON(req);
       ensure(
@@ -144,6 +162,10 @@ export class VaultCoordinator extends DurableObject<Env> {
       this.set("limit", count + 1, (Math.floor(Date.now() / minute) + 1) * minute);
       const tx = randomId();
       const flow: Flow = {
+        redirectUri,
+        grantRevision: revision,
+        consent:
+          !owner || !!owner.needsLogin || (owner.revision ?? "") !== revision || b.renewGrant === true,
         challenge: b.challenge,
         deviceName: b.deviceName,
         vault: b.vault,
@@ -157,7 +179,11 @@ export class VaultCoordinator extends DurableObject<Env> {
       const tx = q.get("tx");
       ensure(validProof(tx));
       const flow = this.get<Flow>("tx:" + tx);
-      ensure(flow?.stage === "new", "login_start_expired", 410);
+      ensure(
+        flow?.stage === "new" && flow.redirectUri === redirectUri && flow.grantRevision === revision,
+        "login_start_expired",
+        410,
+      );
       const cookie = randomId(),
         pkce = randomId(),
         nonce = randomId();
@@ -166,7 +192,7 @@ export class VaultCoordinator extends DurableObject<Env> {
         flow.deviceName === "iPhone / iPad" || /iPad|iPhone|iPod/i.test(req.headers.get("user-agent") ?? "")
           ? randomId()
           : undefined;
-      const url = await googleLink(this.env, state, nonce, pkce, !owner || !!owner.needsLogin);
+      const url = await googleLink(this.env, state, nonce, pkce, flow.consent, flow.redirectUri);
       this.set("state:" + state, tx, flow.until);
       this.set(
         "tx:" + tx,
@@ -183,10 +209,10 @@ export class VaultCoordinator extends DurableObject<Env> {
       const setCookie = cookieName + "=" + cookie + "; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=300";
       return tab ? tabStart(url, state, tab, randomId(), setCookie) : redirect(url, setCookie);
     }
-    if (p === "/oauth/callback" || p === "/oauth/finish") {
+    if (p === callback || p === "/oauth/finish") {
       let params = q;
       if (p === "/oauth/finish") {
-        ensure(req.headers.get("origin") === this.env.APP_ORIGIN, "wrong_origin", 403);
+        ensure(req.headers.get("origin") === origin, "wrong_origin", 403);
         ensure(
           req.headers.get("content-type")?.split(";")[0] === "application/x-www-form-urlencoded",
           "bad_form",
@@ -198,7 +224,15 @@ export class VaultCoordinator extends DurableObject<Env> {
       const tx = this.get<string>("state:" + state);
       const flow = tx ? this.get<Flow>("tx:" + tx) : undefined;
       const cookie = parseCookie(req, cookieName);
-      ensure(tx && flow?.stage === "google" && flow.cookie, "login_state_unavailable", 410);
+      ensure(
+        tx &&
+          flow?.stage === "google" &&
+          flow.cookie &&
+          flow.redirectUri === redirectUri &&
+          flow.grantRevision === revision,
+        "login_state_unavailable",
+        410,
+      );
       const code = params.get("code");
       ensure(code && !params.has("error"), "login_cancelled", 403);
       if (p === "/oauth/finish") {
@@ -218,15 +252,23 @@ export class VaultCoordinator extends DurableObject<Env> {
       }
       this.del("state:" + state);
       this.del("tx:" + tx);
-      const grant = await redeemGoogle(this.env, code, flow.nonce!, flow.pkce!);
+      const grant = await redeemGoogle(this.env, code, flow.nonce!, flow.pkce!, flow.redirectUri);
       ensure(!owner || grant.sub === owner.sub, "account_denied", 403);
-      ensure(grant.refresh || (owner && !owner.needsLogin), "grant_missing", 403);
+      ensure(
+        grant.refresh ||
+          (owner && !owner.needsLogin && (owner.revision ?? "") === revision && !flow.consent),
+        "grant_missing",
+        403,
+      );
       const ticket = randomId(),
         until = Date.now() + 90000;
       this.set(
         "tx:" + tx,
         {
           stage: "ticket",
+          grantRevision: revision,
+          redirectUri,
+          consent: flow.consent,
           challenge: flow.challenge,
           deviceName: flow.deviceName,
           ticket: await hash(ticket),
@@ -254,6 +296,8 @@ export class VaultCoordinator extends DurableObject<Env> {
       const flow = this.get<Flow>("tx:" + b.tx);
       ensure(
         flow?.stage === "ticket" &&
+          flow.redirectUri === redirectUri &&
+          flow.grantRevision === revision &&
           flow.ticket &&
           flow.grant &&
           safeEqual(flow.ticket, await hash(b.ticket)) &&
@@ -263,6 +307,14 @@ export class VaultCoordinator extends DurableObject<Env> {
       );
       const grant = JSON.parse(await unseal(this.env.WRAP_KEY, flow.grant, "login:" + b.tx)) as Grant;
       ensure(!owner || owner.sub === grant.sub, "account_denied", 403);
+      if (this.env.ALLOWED_SUB_SHA256)
+        ensure((await hash(grant.sub)) === this.env.ALLOWED_SUB_SHA256, "account_denied", 403);
+      // A testing-to-production transition must replace the old grant before it
+      // is recorded as complete. Exercise the new refresh token immediately.
+      if (grant.refresh) {
+        const fresh = await refreshGoogle(this.env, grant.refresh);
+        if (fresh.replacement) grant.refresh = fresh.replacement;
+      }
       const token = grant.refresh
         ? await seal(this.env.WRAP_KEY, grant.refresh, "grant:" + grant.sub)
         : owner?.token;
@@ -273,7 +325,14 @@ export class VaultCoordinator extends DurableObject<Env> {
       const session: Session = { id, proof, name: flow.deviceName, expires: Date.now() + 90 * 86400000 };
       this.ctx.storage.transactionSync(() => {
         this.del("tx:" + b.tx);
-        this.set("owner", { email: grant.email, sub: grant.sub, token });
+        this.set("owner", {
+          email: grant.email,
+          sub: grant.sub,
+          token,
+          revision,
+          refreshedAt: grant.refresh ? Date.now() : owner?.refreshedAt,
+          expiresAt: grant.refresh ? grant.expiresAt : owner?.expiresAt,
+        });
         this.set("device:" + id, session, session.expires);
       });
       this.access = undefined;
@@ -287,6 +346,8 @@ export class VaultCoordinator extends DurableObject<Env> {
     if (p === "/v1/session") {
       ensure(safeEqual(s.proof, supplied), "device_revoked", 401);
       const access = randomId();
+      // Keep active devices signed in. Expire abandoned credentials after 90 idle days.
+      s.expires = Date.now() + 90 * 86400000;
       s.access = await hash(access);
       s.until = Date.now() + 15 * minute;
       this.set("device:" + s.id, s, s.expires);
@@ -306,7 +367,14 @@ export class VaultCoordinator extends DurableObject<Env> {
           const { id, name, expires } = JSON.parse(String(row.v)) as Session;
           return { id, name, expires, current: s.id === id };
         });
-      return response({ devices });
+      return response({
+        devices,
+        grant: {
+          renewed: owner.refreshedAt,
+          expiresAt: owner.expiresAt,
+          needsLogin: !!owner.needsLogin || (owner.revision ?? "") !== revision,
+        },
+      });
     }
     if (a.kind === "revoke") {
       ensure(validProof(a.device));
@@ -364,13 +432,14 @@ export default {
       return response({ ok: true, version: __VERSION__, configured: configured(env) });
     if (
       !(
-        (req.method === "GET" && ["/oauth/start", "/oauth/callback"].includes(p)) ||
+        (req.method === "GET" && ["/oauth/start", callbackPath(env)].includes(p)) ||
         (req.method === "POST" &&
           ["/v1/login", "/v1/exchange", "/v1/session", "/v1/sync", "/oauth/finish"].includes(p))
       )
     )
       return response({ error: "not_found" }, 404);
-    if (!configured(env) || u.origin !== env.APP_ORIGIN) return response({ error: "not_configured" }, 503);
+    if (!configured(env) || !boundCallback(env, u.origin))
+      return response({ error: "not_configured" }, 503);
     const ns =
       env.COORDINATORS ??
       (ctx.exports as unknown as { VaultCoordinator: DurableObjectNamespace<VaultCoordinator> })

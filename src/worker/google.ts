@@ -1,8 +1,10 @@
 import { createRemoteJWKSet, jwtVerify } from "jose";
-import { SyncError, ensure, b64, encoder, randomId, challenge } from "../shared/protocol";
+import { SyncError, ensure, b64, encoder, hash, challenge } from "../shared/protocol";
 
-export interface Secrets {
-  APP_ORIGIN: string;
+import { approvedOrigins, type Sites } from "./origins";
+export interface Secrets extends Sites {
+  ALLOWED_SUB_SHA256?: string;
+  GRANT_REVISION?: string;
   GOOGLE_CLIENT_ID: string;
   GOOGLE_CLIENT_SECRET: string;
   ALLOWED_EMAIL: string;
@@ -35,20 +37,22 @@ export async function unseal(secret: string, record: string, purpose: string) {
 }
 export function configured(s: Secrets) {
   return Boolean(
-    s.APP_ORIGIN &&
+    approvedOrigins(s).length &&
+      (!s.ALLOWED_SUB_SHA256 || /^[0-9a-f]{64}$/.test(s.ALLOWED_SUB_SHA256)) &&
       s.GOOGLE_CLIENT_ID &&
       s.GOOGLE_CLIENT_SECRET &&
       s.ALLOWED_EMAIL &&
       s.WRAP_KEY?.length >= 43,
   );
 }
-export type Grant = { sub: string; email: string; refresh?: string };
+export type Grant = { sub: string; email: string; refresh?: string; expiresAt?: number };
 type Tokens = {
   scope?: string;
   access_token?: string;
   id_token?: string;
   refresh_token?: string;
   expires_in?: number;
+  refresh_token_expires_in?: number;
   error?: string;
 };
 export async function googleLink(
@@ -57,10 +61,11 @@ export async function googleLink(
   nonce: string,
   pkce: string,
   consent: boolean,
+  redirectUri: string,
 ) {
   const params = new URLSearchParams({
     client_id: env.GOOGLE_CLIENT_ID,
-    redirect_uri: env.APP_ORIGIN + "/oauth/callback",
+    redirect_uri: redirectUri,
     scope: "openid email " + scope,
     response_type: "code",
     access_type: "offline",
@@ -93,12 +98,13 @@ export async function redeemGoogle(
   code: string,
   nonce: string,
   pkce: string,
+  redirectUri: string,
 ): Promise<Grant> {
   const data = await tokens(env, {
     grant_type: "authorization_code",
     code,
     code_verifier: pkce,
-    redirect_uri: env.APP_ORIGIN + "/oauth/callback",
+    redirect_uri: redirectUri,
   });
   ensure(data.scope?.split(/\s+/).includes(scope) && data.id_token, "drive_permission_required", 403);
   const { payload } = await jwtVerify(data.id_token, jwks, {
@@ -117,7 +123,16 @@ export async function redeemGoogle(
   );
   const email = payload.email.toLowerCase();
   ensure(email === env.ALLOWED_EMAIL.trim().toLowerCase(), "account_denied", 403);
-  return { email, sub: payload.sub, refresh: data.refresh_token };
+  if (env.ALLOWED_SUB_SHA256)
+    ensure(safeEqual(await hash(payload.sub), env.ALLOWED_SUB_SHA256), "account_denied", 403);
+  return {
+    email,
+    sub: payload.sub,
+    refresh: data.refresh_token,
+    expiresAt: data.refresh_token_expires_in
+      ? Date.now() + data.refresh_token_expires_in * 1000
+      : undefined,
+  };
 }
 export async function refreshGoogle(env: Secrets, refresh: string) {
   const t = await tokens(env, { grant_type: "refresh_token", refresh_token: refresh });
@@ -151,4 +166,3 @@ export function safeEqual(a: string, b: string) {
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return diff === 0;
 }
-export const newSecret = randomId;
