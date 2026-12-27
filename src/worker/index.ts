@@ -23,7 +23,7 @@ import {
   type Grant,
   type Secrets,
 } from "./google";
-import { landing, page, redirect, response } from "./page";
+import { landing, page, redirect, response, tabStart, tabReturn } from "./page";
 import { Drive } from "./drive";
 
 type Env = Secrets & { COORDINATORS?: DurableObjectNamespace<VaultCoordinator> };
@@ -34,6 +34,7 @@ type Flow = {
   until: number;
   stage: "new" | "google" | "ticket";
   cookie?: string;
+  tabHash?: string;
   pkce?: string;
   nonce?: string;
   ticket?: string;
@@ -52,13 +53,7 @@ const cookieName = "__Host-drive-flow";
 const minute = 60000;
 const validProof = (x: unknown): x is string => typeof x === "string" && /^[a-zA-Z0-9_-]{43}$/.test(x);
 
-async function readJSON(request: Request) {
-  const limit = new URL(request.url).pathname === "/v1/sync" ? MAX_SIZE * 6 + 16000 : 8192;
-  ensure(
-    request.headers.get("content-type")?.split(";")[0].trim() === "application/json",
-    "json_required",
-    415,
-  );
+async function boundedBody(request: Request, limit: number) {
   const declared = request.headers.get("content-length");
   ensure(!declared || Number(declared) <= limit, "too_large", 413);
   const input = request.body?.getReader();
@@ -73,9 +68,19 @@ async function readJSON(request: Request) {
     ensure(length <= limit, "too_large", 413);
     str += decode.decode(value, { stream: true });
   }
+  return str + decode.decode();
+}
+async function readJSON(request: Request) {
+  const limit = new URL(request.url).pathname === "/v1/sync" ? MAX_SIZE * 6 + 16000 : 8192;
+  ensure(
+    request.headers.get("content-type")?.split(";")[0].trim() === "application/json",
+    "json_required",
+    415,
+  );
+  const text = await boundedBody(request, limit);
   let obj;
   try {
-    obj = JSON.parse(str + decode.decode());
+    obj = JSON.parse(text);
   } catch {
     throw new SyncError("bad_json");
   }
@@ -112,7 +117,7 @@ export class VaultCoordinator extends DurableObject<Env> {
     );
     return pending.catch((error) => {
       const fault = error instanceof SyncError ? error : new SyncError("service_unavailable", 503);
-      if (req.method === "GET")
+      if (req.method === "GET" || new URL(req.url).pathname === "/oauth/finish")
         return page(
           "未完成登录",
           "请返回插件重新登录。若已过期，请重新发起授权。\n" + fault.code,
@@ -152,38 +157,67 @@ export class VaultCoordinator extends DurableObject<Env> {
       const tx = q.get("tx");
       ensure(validProof(tx));
       const flow = this.get<Flow>("tx:" + tx);
-      ensure(flow?.stage === "new", "login_expired", 410);
+      ensure(flow?.stage === "new", "login_start_expired", 410);
       const cookie = randomId(),
         pkce = randomId(),
         nonce = randomId();
       const state = randomId();
+      const tab =
+        flow.deviceName === "iPhone / iPad" || /iPad|iPhone|iPod/i.test(req.headers.get("user-agent") ?? "")
+          ? randomId()
+          : undefined;
       const url = await googleLink(this.env, state, nonce, pkce, !owner || !!owner.needsLogin);
       this.set("state:" + state, tx, flow.until);
       this.set(
         "tx:" + tx,
-        { ...flow, stage: "google", cookie: await hash(cookie), pkce, nonce },
+        {
+          ...flow,
+          stage: "google",
+          cookie: await hash(cookie),
+          tabHash: tab ? await hash(tab) : undefined,
+          pkce,
+          nonce,
+        },
         flow.until,
       );
-      return redirect(
-        url,
-        cookieName + "=" + cookie + "; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=300",
-      );
+      const setCookie = cookieName + "=" + cookie + "; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=300";
+      return tab ? tabStart(url, state, tab, randomId(), setCookie) : redirect(url, setCookie);
     }
-    if (p === "/oauth/callback") {
-      const state = q.get("state");
-      ensure(validProof(state), "login_expired", 410);
+    if (p === "/oauth/callback" || p === "/oauth/finish") {
+      let params = q;
+      if (p === "/oauth/finish") {
+        ensure(req.headers.get("origin") === this.env.APP_ORIGIN, "wrong_origin", 403);
+        ensure(
+          req.headers.get("content-type")?.split(";")[0] === "application/x-www-form-urlencoded",
+          "bad_form",
+        );
+        params = new URLSearchParams(await boundedBody(req, 8192));
+      }
+      const state = params.get("state");
+      ensure(validProof(state), "invalid_state_parameter", 410);
       const tx = this.get<string>("state:" + state);
       const flow = tx ? this.get<Flow>("tx:" + tx) : undefined;
       const cookie = parseCookie(req, cookieName);
-      ensure(
-        flow?.stage === "google" && cookie && flow.cookie && safeEqual(flow.cookie, await hash(cookie)),
-        "login_expired",
-        410,
-      );
+      ensure(tx && flow?.stage === "google" && flow.cookie, "login_state_unavailable", 410);
+      const code = params.get("code");
+      ensure(code && !params.has("error"), "login_cancelled", 403);
+      if (p === "/oauth/finish") {
+        const tab = params.get("tab");
+        ensure(
+          flow.tabHash && validProof(tab) && safeEqual(flow.tabHash, await hash(tab)),
+          "browser_tab_missing",
+          410,
+        );
+      } else if (flow.tabHash) {
+        // A tab-bound proof survives a cross-site return that drops cookies.
+        // Prefer the HttpOnly cookie when it arrived intact.
+        if (!cookie || !safeEqual(flow.cookie, await hash(cookie))) return tabReturn(randomId());
+      } else {
+        ensure(cookie, "browser_cookie_missing", 410);
+        ensure(safeEqual(flow.cookie, await hash(cookie)), "browser_cookie_mismatch", 410);
+      }
       this.del("state:" + state);
       this.del("tx:" + tx);
-      const code = q.get("code");
-      ensure(code && !q.has("error"), "login_cancelled", 403);
       const grant = await redeemGoogle(this.env, code, flow.nonce!, flow.pkce!);
       ensure(!owner || grant.sub === owner.sub, "account_denied", 403);
       ensure(grant.refresh || (owner && !owner.needsLogin), "grant_missing", 403);
@@ -331,7 +365,8 @@ export default {
     if (
       !(
         (req.method === "GET" && ["/oauth/start", "/oauth/callback"].includes(p)) ||
-        (req.method === "POST" && ["/v1/login", "/v1/exchange", "/v1/session", "/v1/sync"].includes(p))
+        (req.method === "POST" &&
+          ["/v1/login", "/v1/exchange", "/v1/session", "/v1/sync", "/oauth/finish"].includes(p))
       )
     )
       return response({ error: "not_found" }, 404);

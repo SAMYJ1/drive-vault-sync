@@ -154,3 +154,40 @@ test("reject bulky login requests before consuming device state", async (t) => {
     413,
   );
 });
+
+test("Safari can finish in the initiating tab without a redirect cookie, but a copied URL cannot", async (t) => {
+  const lab = await fixture();
+  t.after(() => lab.dispose());
+  const verifier = randomId();
+  const { challenge } = await import("../src/shared/protocol");
+  const { tx } = (await (
+    await lab.dispatch("/v1/login", {
+      deviceName: "iPhone / iPad",
+      vault: "DriveSyncLab",
+      challenge: await challenge(verifier),
+    })
+  ).json()) as { tx: string };
+  const initial = await lab.dispatch("/oauth/start?tx=" + tx);
+  assert.equal(initial.status, 200);
+  assert.match(initial.headers.get("Content-Security-Policy")!, /script-src 'nonce-/);
+  const first = await initial.text();
+  const url = new URL(JSON.parse(first.match(/location\.replace\((".*?")\)/)![1]));
+  const proof = first.match(/sessionStorage\.setItem\("[^"]+","([\w-]+)"\)/)![1];
+  const back = lab.issue(url);
+  const callback = await lab.dispatch(back);
+  assert.equal(callback.status, 200);
+  const page = await callback.text();
+  assert(!page.includes(proof));
+  assert(!page.includes("obsidian://"));
+  assert(page.includes("sessionStorage.getItem"));
+  const data = Object.fromEntries(new URL(back, "https://lab.invalid").searchParams);
+  const finish = (tab: string, origin = "https://lab.invalid") => lab.finishTab({ ...data, tab }, origin);
+  assert.equal((await finish(proof, "https://wrong.invalid")).status, 403);
+  assert.equal((await finish(randomId())).status, 410);
+  assert.equal(lab.fake.issued, 0);
+  const good = await finish(proof);
+  assert.equal(good.status, 200);
+  const ticket = (await good.text()).match(/ticket=([\w-]+)/)![1];
+  assert.equal((await finish(proof)).status, 410);
+  assert.equal((await lab.dispatch("/v1/exchange", { tx, ticket, verifier })).status, 200);
+});

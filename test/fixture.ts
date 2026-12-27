@@ -243,6 +243,12 @@ export async function fixture(persist?: string, publicOrigin = "https://lab.inva
     db,
     fake,
     dispatch,
+    finishTab: (fields: Record<string, string>, origin: string) =>
+      mf.dispatchFetch(publicOrigin + "/oauth/finish", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", Origin: origin },
+        body: new URLSearchParams(fields).toString(),
+      }),
     begin,
     browser,
     connect,

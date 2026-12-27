@@ -37,3 +37,79 @@ export const response = (data: unknown, status = 200) => Response.json(data, { s
 export function redirect(url: string, cookie: string) {
   return new Response(null, { status: 302, headers: { ...secure, location: url, "Set-Cookie": cookie } });
 }
+
+// Safari can omit a cookie set on a redirect from a native app. Establish the
+// browser binding in a first-party document, before leaving for Google.
+export async function tabStart(url: string, state: string, proof: string, nonce: string, cookie: string) {
+  const r = page("正在打开 Google", "请在本标签页完成登录，随后返回 Obsidian。");
+  const safeURL = JSON.stringify(url).replaceAll("<", "\\u003c");
+  const script =
+    '<script nonce="' +
+    nonce +
+    '">try{sessionStorage.setItem("dvs-tab:' +
+    state +
+    '","' +
+    proof +
+    '")}catch{}location.replace(' +
+    safeURL +
+    ")</script>";
+  const headers = new Headers(r.headers);
+  headers.set(
+    "Content-Security-Policy",
+    secure["Content-Security-Policy"] + "; script-src 'nonce-" + nonce + "'",
+  );
+  headers.set("Set-Cookie", cookie);
+  return new Response(
+    (await r.text()).replace("</body>", () => script + "</body>"),
+    { headers },
+  );
+}
+export async function tabReturn(nonce: string) {
+  const r = page("正在验证本次登录", "请保持此页面打开。若没有自动继续，请在 Obsidian 重新发起登录。");
+  const headers = new Headers(r.headers);
+  headers.set(
+    "Content-Security-Policy",
+    secure["Content-Security-Policy"].replace("form-action 'none'", "form-action 'self'") +
+      "; script-src 'nonce-" +
+      nonce +
+      "'",
+  );
+  headers.set("Referrer-Policy", "strict-origin");
+  const script =
+    '<script nonce="' +
+    nonce +
+    '">' +
+    `
+  (() => {
+    const q=new URLSearchParams(location.search)
+    const state=q.get("state"),code=q.get("code"),k="dvs-tab:"+state
+    history.replaceState(null,"","/oauth/callback")
+    let tab
+    try {
+      tab=sessionStorage.getItem(k)
+      sessionStorage.removeItem(k)
+    } catch {}
+    if(!tab||!code){
+      document.querySelector("h1").textContent="请重新登录"
+      document.querySelector("p").textContent="请从 Obsidian 发起登录，并在同一浏览器标签页完成授权。"
+      return
+    }
+    const form=document.createElement("form")
+    form.method="POST"
+    form.action="/oauth/finish"
+    for(const [name,value] of Object.entries({state,code,tab})){
+      const input=document.createElement("input")
+      input.type="hidden"
+      input.name=name
+      input.value=value
+      form.append(input)
+    }
+    document.body.append(form)
+    form.submit()
+  })()
+  </script>`;
+  return new Response(
+    (await r.text()).replace("</body>", () => script + "</body>"),
+    { headers },
+  );
+}
