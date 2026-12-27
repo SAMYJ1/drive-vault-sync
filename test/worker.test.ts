@@ -270,3 +270,44 @@ test("production transition needs a fresh offline grant and preserves other devi
   await lab.connect();
   assert.equal((await a.api({ kind: "devices" })).devices.length, 3);
 });
+
+test("replacing an unconfirmed create reuses its preallocated Drive ID", async (t) => {
+  const lab = await fixture();
+  t.after(() => lab.dispose());
+  const client = await lab.connect();
+  const root = (await client.api({ kind: "createLibrary", name: "Lab", opId: randomId() })).library.id;
+  const create = (content: string) => ({
+    kind: "write",
+    library: root,
+    change: { path: "late.md", opId: randomId(), content, base: null },
+  });
+  const v1 = create("first save");
+  lab.fake.failBeforeCommit = true;
+  await client.api(v1, 503);
+  const reserved = lab.fake.lastTarget;
+  lab.fake.failBeforeCommit = false;
+  const v2 = create("second save");
+  const current = (await client.api(v2)).entry;
+  assert.equal(current.id, reserved);
+  assert.equal(lab.db.get(current.id)?.body, "second save");
+  await client.api(v1, 409);
+  assert.equal(lab.fake.writes, 1);
+});
+
+test("an uncertain update cannot be displaced by a separate writer with a stale version", async (t) => {
+  const lab = await fixture();
+  t.after(() => lab.dispose());
+  const a = await lab.connect(),
+    b = await lab.connect();
+  const library = (await a.api({ kind: "createLibrary", name: "Test", opId: randomId() })).library.id;
+  const submit = (content: string, base = null) => ({
+    kind: "write",
+    library,
+    change: { opId: randomId(), path: "file.md", base, content },
+  });
+  const first = (await a.api(submit("original"))).entry;
+  lab.fake.dropNext = true;
+  await a.api(submit("written but reply was lost", first), 503);
+  await b.api(submit("unsynced", first), 409);
+  assert.equal(lab.db.get(first.id)?.body, "written but reply was lost");
+});

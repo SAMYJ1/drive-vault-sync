@@ -42,6 +42,8 @@ export async function fixture(
     issued: 0,
     offline: false,
     dropNext: false,
+    failBeforeCommit: false,
+    lastTarget: "",
     rateLimited: false,
     hideFile: "",
     incomplete: false,
@@ -168,6 +170,8 @@ export async function fixture(
           data.mimeType === "text/markdown" ? payload.toString("utf8") : new Uint8Array(payload).buffer;
       }
       const target = requestId ?? data.id;
+      fake.lastTarget = target;
+      if (fake.failBeforeCommit) return json({}, 503);
       const prev = db.get(target);
       if (prev && method === "POST") return json({}, 409);
       if (method === "PATCH" && !prev) return json({}, 404);

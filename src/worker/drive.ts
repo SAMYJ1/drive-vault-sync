@@ -46,6 +46,8 @@ type Intent = {
   locks: string[];
   outcome?: Entry;
   priorNameLock?: string;
+  create?: boolean;
+  superseded?: boolean;
 };
 type Tree = { entries: Entry[]; dirs: Map<string, string>; byId: Map<string, Item> };
 const api = "https://www.googleapis.com/drive/v3/files";
@@ -305,7 +307,7 @@ export class Drive {
     try {
       item = await this.fresh(intent.id);
     } catch (e) {
-      if (e instanceof SyncError && e.code === "file_unavailable") return;
+      if (e instanceof SyncError && e.code === "file_unavailable") return null;
       throw e;
     }
     checkFile(item, root);
@@ -335,17 +337,30 @@ export class Drive {
     const prev = this.store.get<Intent>("op:" + marker);
     if (prev) {
       ensure(prev.stamp === stamp, "op_reused", 422);
+      ensure(!prev.superseded, "conflict", 409);
       if (prev.outcome) return { entry: prev.outcome };
       const done = await this.recover(root, prev);
       if (done) return done;
     }
+    let reservation: Intent | undefined;
     const locks = ["path:" + root + ":" + key(c.path)];
     if (c.base) locks.push("note:" + root + ":" + c.base.id);
     for (const lock of locks) {
       const other = this.store.get<string>(lock);
       if (other && other !== marker) {
         const intent = this.store.get<Intent>("op:" + other);
-        ensure(intent && (await this.recover(root, intent)), "write_uncertain", 423);
+        ensure(intent, "write_uncertain", 423);
+        const recovered = await this.recover(root, intent);
+        if (recovered) continue;
+        // An unconfirmed NEW file may have been edited while the device was
+        // offline. Reuse the exact preallocated ID only after Drive reports
+        // that ID missing. A late create cannot replace another create at it.
+        ensure(
+          recovered === null && intent.create && !c.base && intent.path === c.path && !prev,
+          "write_uncertain",
+          423,
+        );
+        reservation = intent;
       }
     }
     const tree = await this.tree(root);
@@ -384,7 +399,7 @@ export class Drive {
         );
       parent = existingDir ?? (await this.mkdir(segment, root, parent));
     }
-    const id = prev?.id ?? existing?.id ?? (await this.id());
+    const id = prev?.id ?? existing?.id ?? reservation?.id ?? (await this.id());
     const params = new URLSearchParams({ uploadType: "multipart", fields });
     const headers = new Headers();
     const meta: Record<string, unknown> = {
@@ -431,8 +446,23 @@ export class Drive {
     }
     const priorNameLock =
       c.base && key(c.base.path) !== key(c.path) ? "path:" + root + ":" + key(c.base.path) : undefined;
-    const intent: Intent = { id, stamp, marker, path: c.path, hash: dataHash, locks, priorNameLock };
+    const intent: Intent = {
+      id,
+      stamp,
+      marker,
+      path: c.path,
+      hash: dataHash,
+      locks,
+      priorNameLock,
+      create: !existing,
+    };
     this.store.transaction(() => {
+      if (reservation)
+        this.store.set(
+          "op:" + reservation.marker,
+          { ...reservation, superseded: true },
+          Date.now() + 30 * 86400000,
+        );
       this.store.set("op:" + marker, intent);
       for (const lock of locks) this.store.set(lock, marker);
     });
