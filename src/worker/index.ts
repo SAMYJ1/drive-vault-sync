@@ -139,6 +139,68 @@ export class VaultCoordinator extends DurableObject<Env> {
       return response({ error: fault.code }, fault.status);
     });
   }
+  private async driveFor(owner: Owner) {
+    ensure(!owner.needsLogin, "reauthorize", 401);
+    if (!this.access || this.access.until < Date.now()) {
+      try {
+        const t = await refreshGoogle(
+          this.env,
+          await unseal(this.env.WRAP_KEY, owner.token, "grant:" + owner.sub),
+        );
+        if (t.replacement)
+          this.set("owner", {
+            ...owner,
+            token: await seal(this.env.WRAP_KEY, t.replacement, "grant:" + owner.sub),
+          });
+        this.access = { access: t.access, until: t.until };
+      } catch (e) {
+        if (e instanceof SyncError && e.code === "reauthorize")
+          this.set("owner", { ...owner, needsLogin: true });
+        throw e;
+      }
+    }
+    const store = {
+      scan: <T>(prefix: string) =>
+        this.sql
+          .exec(
+            "SELECT v FROM state WHERE k>=? AND k<? AND (expires IS NULL OR expires>?)",
+            prefix,
+            prefix + "\uffff",
+            Date.now(),
+          )
+          .toArray()
+          .map((row) => JSON.parse(String(row.v)) as T),
+      schedule: async (at: number) => {
+        const prev = await this.ctx.storage.getAlarm();
+        if (prev === null || prev > at) await this.ctx.storage.setAlarm(at);
+      },
+      get: <T>(k: string) => this.get<T>(k),
+      set: (k: string, v: unknown, e?: number) => this.set(k, v, e),
+      del: (k: string) => this.del(k),
+      transaction: (f: () => void) => this.ctx.storage.transactionSync(f),
+    };
+    return new Drive(this.access.access, store);
+  }
+  async alarm() {
+    const cleanup = this.tail.then(async () => {
+      const owner = this.get<Owner>("owner");
+      if (!owner || owner.needsLogin) {
+        await this.ctx.storage.setAlarm(Date.now() + 86400000);
+        return;
+      }
+      try {
+        await (await this.driveFor(owner)).recovery().expire();
+      } catch {
+        this.access = undefined;
+        await this.ctx.storage.setAlarm(Date.now() + 60 * minute);
+      }
+    });
+    this.tail = cleanup.then(
+      () => undefined,
+      () => undefined,
+    );
+    await cleanup;
+  }
   private async handle(req: Request) {
     const { pathname: p, searchParams: q, origin } = new URL(req.url);
     const callback = callbackPath(this.env);
@@ -405,33 +467,9 @@ export class VaultCoordinator extends DurableObject<Env> {
       );
       return response({ ok: true });
     }
-    ensure(!owner.needsLogin, "reauthorize", 401);
-    if (!this.access || this.access.until < Date.now()) {
-      try {
-        const t = await refreshGoogle(
-          this.env,
-          await unseal(this.env.WRAP_KEY, owner.token, "grant:" + owner.sub),
-        );
-        if (t.replacement)
-          this.set("owner", {
-            ...owner,
-            token: await seal(this.env.WRAP_KEY, t.replacement, "grant:" + owner.sub),
-          });
-        this.access = { access: t.access, until: t.until };
-      } catch (e) {
-        if (e instanceof SyncError && e.code === "reauthorize")
-          this.set("owner", { ...owner, needsLogin: true });
-        throw e;
-      }
-    }
-    const store = {
-      get: <T>(k: string) => this.get<T>(k),
-      set: (k: string, v: unknown, e?: number) => this.set(k, v, e),
-      del: (k: string) => this.del(k),
-      transaction: (f: () => void) => this.ctx.storage.transactionSync(f),
-    };
+    const drive = await this.driveFor(owner);
     try {
-      const result = await new Drive(this.access.access, store).run(a, s.id);
+      const result = await drive.run(a, s.id);
       if ("content" in result && result.content instanceof ArrayBuffer)
         return binaryResponse(result.content);
       return response(result);

@@ -103,6 +103,29 @@ module.exports = class MacProbe extends Plugin {
       await syncNow();
       await this.report({ stage, issues: p.prefs.state.problems.map((x) => x.code) });
     }
+    await signal("review");
+    await syncNow();
+    const notePair = p.prefs.state.pairs.find((pair) => pair.main.path === name);
+    const photoPair = p.prefs.state.pairs.find((pair) => pair.main.path === image);
+    if (!notePair || !photoPair) throw Error("Both conflicts must be available on each client");
+    const panel = p.openCenter();
+    if (opts.side === "B") {
+      await panel.compare(notePair);
+      panel.contentEl.querySelector("textarea").value = "未提交的合并稿";
+    }
+    await this.report({ stage: "reviewing", count: p.prefs.state.pairs.length });
+    await signal("reviewResult");
+    await syncNow();
+    await this.report({
+      stage: "reviewResult",
+      count: p.prefs.state.pairs.length,
+      visible: panel.contentEl.querySelector(".dvs-tabs button")?.textContent,
+      preserved: panel.contentEl.querySelector("textarea")?.value,
+      warning: panel.contentEl.querySelector("[role=alert]")?.textContent,
+      text: await v.read(v.getAbstractFileByPath(name)),
+      problems: p.prefs.state.problems,
+    });
+    panel.close();
     await signal("auto");
     const until = Date.now();
     await wait(() => v.getAbstractFileByPath("自动接收.md"));

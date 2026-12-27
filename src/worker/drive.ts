@@ -1,3 +1,6 @@
+import { Decisions } from "./decisions";
+import { originalPath, sibling } from "../shared/conflicts";
+import { Recovery } from "./recovery";
 import { isNote, mime, compatible, limitFor, sizeOf, type Content } from "../shared/content";
 import { bytesOf } from "./bytes";
 import {
@@ -22,8 +25,10 @@ export interface Store {
   set(k: string, v: unknown, expires?: number): void;
   del(k: string): void;
   transaction(f: () => void): void;
+  scan<T>(prefix: string): T[];
+  schedule(at: number): Promise<void>;
 }
-type Item = {
+export type Item = {
   id: string;
   name: string;
   mimeType: string;
@@ -49,7 +54,7 @@ type Intent = {
   create?: boolean;
   superseded?: boolean;
 };
-type Tree = { entries: Entry[]; dirs: Map<string, string>; byId: Map<string, Item> };
+export type Tree = { entries: Entry[]; dirs: Map<string, string>; byId: Map<string, Item> };
 const api = "https://www.googleapis.com/drive/v3/files";
 const upload = "https://www.googleapis.com/upload/drive/v3/files";
 const folder = "application/vnd.google-apps.folder";
@@ -206,6 +211,108 @@ export class Drive {
     );
     return id;
   }
+  private archiveFolder?: string;
+  private async ensureArchive() {
+    if (this.archiveFolder) return this.archiveFolder;
+    const prior = this.store.get<string>("archive:folder");
+    const id = prior ?? (await this.id());
+    if (!prior) this.store.set("archive:folder", id);
+    let current: Item | undefined;
+    if (prior) {
+      try {
+        current = await this.fresh(id);
+      } catch (e) {
+        if (!(e instanceof SyncError && e.code === "file_unavailable")) throw e;
+      }
+    }
+    if (!current) {
+      const data = {
+        id,
+        name: "Drive Vault Sync · Recovery",
+        mimeType: folder,
+        appProperties: { dvsType: "recovery", dvsRoot: id },
+      };
+      current = (await (
+        await this.send(api + "?fields=" + encodeURIComponent(fields), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(data),
+        })
+      ).json()) as Item;
+    }
+    ensure(
+      current.id === id &&
+        current.mimeType === folder &&
+        isPrivate(current) &&
+        current.appProperties?.dvsType === "recovery" &&
+        current.appProperties?.dvsRoot === id,
+      "archive_unavailable",
+      409,
+    );
+    return (this.archiveFolder = id);
+  }
+  private async trash(item: Item) {
+    const headers = new Headers({ "Content-Type": "application/json" });
+    if (item.etag) headers.set("If-Match", item.etag);
+    const file = (await (
+      await this.send(api + "/" + item.id + "?fields=id,trashed", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ trashed: true }),
+      })
+    ).json()) as Item;
+    ensure(file.id === item.id && file.trashed, "archive_unavailable", 503);
+  }
+  recovery() {
+    return new Recovery(this.store, {
+      fresh: (id) => this.fresh(id),
+      allocate: () => this.id(),
+      folder: () => this.ensureArchive(),
+      trash: (item) => this.trash(item),
+      copy: async (id, meta) =>
+        (await (
+          await this.send(api + "/" + id + "/copy?fields=" + encodeURIComponent(fields), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(meta),
+          })
+        ).json()) as Item,
+    });
+  }
+  private decisions(root: string, device: string) {
+    const current = async (entry: Entry) => {
+      const f = await this.fresh(entry.id);
+      checkFile(f, root);
+      ensure(
+        f.sha256Checksum === entry.hash && f.name.normalize("NFC") === entry.path.split("/").pop(),
+        "conflict_changed",
+        409,
+      );
+      return f;
+    };
+    return new Decisions(root, this.store, this.recovery(), {
+      tree: () => this.tree(root),
+      read: async (e) => (await this.read(root, e)).content,
+      head: async (e) => {
+        const file = await current(e);
+        await this.verifyPath(root, e, file);
+      },
+      write: async (change) => (await this.write(root, change, device, true)).entry,
+      retire: async (entry) => {
+        const file = await this.fresh(entry.id);
+        if (file.trashed) return;
+        checkFile(file, root);
+        ensure(
+          file.sha256Checksum === entry.hash && file.name.normalize("NFC") === entry.path.split("/").pop(),
+          "variant_changed",
+          409,
+        );
+        ensure(validRoot(await this.fresh(root)), "library_unavailable", 409);
+        await this.verifyPath(root, entry, file);
+        await this.trash(file);
+      },
+    });
+  }
   private async tree(root: string): Promise<Tree> {
     ensure(validID(root));
     ensure(validRoot(await this.fresh(root)), "library_unavailable", 409);
@@ -260,12 +367,7 @@ export class Drive {
     ensure(compatible(item.name, text), "not_text");
     return text;
   }
-  private async read(root: string, requested: Entry) {
-    ensure(validEntry(requested));
-    ensure(validRoot(await this.fresh(root)), "library_unavailable", 409);
-    const item = await this.fresh(requested.id);
-    checkFile(item, root);
-    ensure(item.version === requested.version, "file_changed", 409);
+  private async verifyPath(root: string, requested: Entry, item: Item) {
     let parent = item.parents![0];
     const path = requested.path.split("/");
     ensure(item.name.normalize("NFC") === path.pop(), "file_changed", 409);
@@ -284,6 +386,14 @@ export class Drive {
       parent = dir.parents[0];
     }
     ensure(parent === root, "scope_changed", 409);
+  }
+  private async read(root: string, requested: Entry) {
+    ensure(validEntry(requested));
+    ensure(validRoot(await this.fresh(root)), "library_unavailable", 409);
+    const item = await this.fresh(requested.id);
+    checkFile(item, root);
+    ensure(item.version === requested.version, "file_changed", 409);
+    await this.verifyPath(root, requested, item);
     const content = await this.download(item);
     ensure((await hash(content)) === requested.hash, "file_changed", 409);
     return { content };
@@ -318,7 +428,7 @@ export class Drive {
       return this.finish(intent, entry);
     }
   }
-  private async write(root: string, c: Mutation, device: string) {
+  private async write(root: string, c: Mutation, device: string, archived = false) {
     ensure(
       c &&
         safePath(c.path) &&
@@ -332,7 +442,15 @@ export class Drive {
     const marker = await hash(JSON.stringify([root, device, c.opId]));
     const dataHash = await hash(c.content);
     const stamp = await hash(
-      JSON.stringify([c.path, c.base?.id, c.base?.version, c.base?.path, c.base?.hash, dataHash]),
+      JSON.stringify([
+        c.path,
+        c.base?.id,
+        c.base?.version,
+        c.base?.path,
+        c.base?.hash,
+        dataHash,
+        ...(c.conflictOf ? [c.conflictOf] : []),
+      ]),
     );
     const prev = this.store.get<Intent>("op:" + marker);
     if (prev) {
@@ -364,6 +482,24 @@ export class Drive {
       }
     }
     const tree = await this.tree(root);
+    if (c.conflictOf !== undefined) {
+      const parent = tree.entries.find((f) => f.id === c.conflictOf);
+      ensure(
+        !c.base &&
+          parent &&
+          originalPath(c.path) !== c.path &&
+          isNote(c.path) === isNote(parent.path) &&
+          c.path.slice(c.path.lastIndexOf(".")).toLowerCase() ===
+            parent.path.slice(parent.path.lastIndexOf(".")).toLowerCase(),
+        "invalid_pair",
+      );
+    }
+    if (c.base)
+      ensure(
+        this.store.get<{ both: boolean }>("closed:" + root + ":" + c.base.id)?.both !== false,
+        "already_resolved",
+        409,
+      );
     const occupying = tree.entries.find((x) => key(x.path) === key(c.path));
     ensure(
       (!occupying || occupying.id === c.base?.id) &&
@@ -405,12 +541,33 @@ export class Drive {
     const meta: Record<string, unknown> = {
       name,
       mimeType: mime(c.path),
-      appProperties: { dvsRoot: root, dvsType: isNote(c.path) ? "note" : "attachment", dvsOp: marker },
+      appProperties: {
+        dvsRoot: root,
+        dvsType: isNote(c.path) ? "note" : "attachment",
+        dvsOp: marker,
+        ...(!existing || existing.appProperties?.dvsManaged === "3" ? { dvsManaged: "3" } : {}),
+        ...(c.conflictOf
+          ? {
+              dvsConflictOf: c.conflictOf,
+              dvsSource: [...(this.store.get<{ name: string }>("device:" + device)?.name || "")]
+                .slice(0, 22)
+                .join(""),
+            }
+          : {}),
+        ...(existing?.appProperties?.dvsConflictOf
+          ? {
+              dvsConflictOf: existing.appProperties.dvsConflictOf,
+              dvsSource: existing.appProperties.dvsSource ?? "",
+            }
+          : {}),
+      },
     };
     if (existing) {
       const now = await this.fresh(id);
       checkFile(now, root);
       ensure(now.version === c.base!.version && now.parents![0] === existing.parents![0], "conflict", 409);
+      if (!archived && c.base!.hash !== dataHash)
+        await this.recovery().save(root, c.base!, marker, "edit", "main");
       if (now.etag) headers.set("If-Match", now.etag);
       if (parent !== now.parents![0]) {
         params.set("addParents", parent);
@@ -528,12 +685,27 @@ export class Drive {
     }
     ensure("library" in a && validID(a.library));
     switch (a.kind) {
-      case "list":
-        return {
-          entries: (await this.tree(a.library)).entries.filter(
-            (f) => a.includeAttachments === true || isNote(f.path),
-          ),
-        };
+      case "history":
+        ensure(validRoot(await this.fresh(a.library)), "library_unavailable", 409);
+        return this.recovery().page(a.library, a.cursor, a.query);
+      case "preview":
+      case "restore": {
+        if (a.kind === "restore") ensure(validID(a.opId));
+        ensure(validRoot(await this.fresh(a.library)), "library_unavailable", 409);
+        const { file, record } = await this.recovery().open(a.library, a.snapshot);
+        ensure(isNote(record.path) === isNote(file.name), "archive_mismatch", 409);
+        const content = await this.download(file);
+        ensure((await hash(content)) === record.hash, "archive_mismatch", 409);
+        if (a.kind === "preview") return { content };
+        const path = sibling(record.path, "恢复 " + (await hash(a.opId)).slice(0, 10));
+        return this.write(a.library, { opId: a.opId, path, content, base: null }, device);
+      }
+      case "resolve":
+        return this.decisions(a.library, device).resolve(a.resolution, device);
+      case "list": {
+        const listing = await this.decisions(a.library, device).view(!!a.includeAttachments);
+        return a.center ? listing : { entries: listing.entries };
+      }
       case "read":
         return this.read(a.library, a.entry);
       case "write":

@@ -1,3 +1,4 @@
+import type { Listing, Resolution, Outcome, Snapshot } from "../shared/conflicts";
 import { metaHeader, packet } from "../shared/binary";
 import { isNote, type Content } from "../shared/content";
 import { requestUrl } from "obsidian";
@@ -66,7 +67,9 @@ export class Client {
         new Promise<never>((_, reject) => {
           timeout = setTimeout(
             () => reject(new SyncError("timeout", 503)),
-            upload || download ? 180000 : 55000,
+            upload || download || ["resolve", "restore", "preview"].includes((data as Action).kind)
+              ? 180000
+              : 55000,
           );
         }),
       ]);
@@ -78,15 +81,12 @@ export class Client {
         } catch {}
         throw new SyncError(code, result.status);
       }
-      if (download) {
-        ensure(
-          Object.entries(result.headers).some(
-            ([k, v]) => k.toLowerCase() === "content-type" && v.startsWith("application/octet-stream"),
-          ),
-          "invalid_receipt",
-          503,
+      if (download || (data as Action).kind === "preview") {
+        const binary = Object.entries(result.headers).some(
+          ([k, v]) => k.toLowerCase() === "content-type" && v.startsWith("application/octet-stream"),
         );
-        return { content: result.arrayBuffer } as T;
+        if (binary) return { content: result.arrayBuffer } as T;
+        ensure(!download, "invalid_receipt", 503);
       }
       return result.json as T;
     } catch (e) {
@@ -145,6 +145,20 @@ export class Client {
   }
   remote(root: Library, includeAttachments = true) {
     return {
+      center: () => this.api<Listing>({ kind: "list", library: root.id, includeAttachments, center: true }),
+      resolve: async (resolution: Resolution) =>
+        (await this.api<{ outcome: Outcome }>({ kind: "resolve", library: root.id, resolution })).outcome,
+      history: (cursor?: string, query?: string) =>
+        this.api<{ versions: Snapshot[]; next?: string }>({
+          kind: "history",
+          library: root.id,
+          cursor,
+          query,
+        }),
+      preview: async (snapshot: string) =>
+        (await this.api<{ content: Content }>({ kind: "preview", library: root.id, snapshot })).content,
+      restore: async (snapshot: string, opId: string) =>
+        (await this.api<{ entry: Entry }>({ kind: "restore", library: root.id, snapshot, opId })).entry,
       list: async () =>
         (await this.api<{ entries: Entry[] }>({ kind: "list", library: root.id, includeAttachments }))
           .entries,

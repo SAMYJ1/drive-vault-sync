@@ -14,7 +14,10 @@ const generic = process.argv.includes("--public");
 const origin = generic ? "" : process.env.SYNC_ORIGIN || "";
 const labOnly = !generic && process.env.LAB_ONLY === "1";
 if (labOnly && !origin) throw Error("LAB_ONLY requires SYNC_ORIGIN");
-const notice = await readFile("LICENSE", "utf8");
+const notice =
+  (await readFile("LICENSE", "utf8")) +
+  "\nThird-party component: diff\n" +
+  (await readFile("node_modules/diff/LICENSE", "utf8"));
 if (origin && (!origin.startsWith("https://") || new URL(origin).origin !== origin))
   throw Error("SYNC_ORIGIN must be a bare HTTPS origin");
 const manifest = JSON.parse(await readFile("manifest.json", "utf8"));

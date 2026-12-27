@@ -31,3 +31,239 @@
 .is-mobile .dvs-panel .setting-item-control {
   flex-wrap: wrap;
 }
+
+/* Conflict center uses the current vault's theme, including on iOS. */
+.modal.dvs-center {
+  width: min(900px, 95vw);
+  max-width: 95vw;
+}
+.dvs-content {
+  color: var(--text-normal);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  padding: 2px 2px var(--size-4-2);
+}
+.dvs-content button {
+  height: auto;
+  min-height: 34px;
+  white-space: normal;
+  padding: 7px 13px;
+}
+.dvs-content .dvs-tabs,
+.dvs-content .dvs-actions,
+.dvs-content .dvs-tools,
+.dvs-content .dvs-choices,
+.dvs-content .dvs-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.dvs-tabs {
+  margin: 0 0 15px;
+}
+.dvs-content .dvs-refresh {
+  margin-inline-start: auto;
+}
+.dvs-content .dvs-search {
+  display: flex;
+  gap: 7px;
+  align-items: stretch;
+}
+.dvs-content .dvs-search input {
+  min-width: 0;
+  flex: 1;
+  height: auto;
+}
+.is-mobile .dvs-content .dvs-search input {
+  font-size: 16px;
+}
+.dvs-content .dvs-tabs button,
+.dvs-content .dvs-choices button {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  box-shadow: none;
+}
+.dvs-center button[aria-pressed="true"] {
+  background: var(--background-modifier-active-hover);
+  border-color: var(--interactive-accent);
+  font-weight: var(--font-semibold);
+}
+.dvs-content h3 {
+  font-size: var(--font-ui-medium);
+  margin: 14px 0 5px;
+}
+.dvs-content .dvs-sub,
+.dvs-content .dvs-name {
+  font-size: var(--font-ui-small);
+  color: var(--text-muted);
+  margin: 5px 0 10px;
+  line-height: 1.55;
+}
+.dvs-file {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  border-top: 1px solid var(--background-modifier-border);
+  padding: 16px 0;
+}
+.dvs-file-info {
+  min-width: 0;
+  flex: 1;
+}
+.dvs-file strong {
+  font-size: var(--font-ui-medium);
+  font-weight: var(--font-semibold);
+}
+.dvs-content .dvs-file .dvs-sub {
+  margin: 4px 0 0;
+}
+.dvs-file button {
+  flex-shrink: 0;
+}
+.dvs-icon {
+  color: var(--text-accent);
+  display: flex;
+}
+.dvs-empty {
+  padding: 32px 6px;
+  text-align: center;
+}
+.dvs-empty .dvs-icon {
+  justify-content: center;
+  margin-bottom: 8px;
+}
+.dvs-compare {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 15px 0;
+}
+.dvs-side {
+  min-width: 0;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  padding: 12px;
+  background: var(--background-secondary);
+}
+.dvs-side.dvs-selected {
+  border-color: var(--interactive-accent);
+  box-shadow: 0 0 0 1px var(--interactive-accent);
+}
+.dvs-images .dvs-side {
+  display: grid;
+  grid-template-rows: subgrid;
+  grid-row: span 5;
+  align-items: start;
+  row-gap: 0;
+}
+.dvs-images .dvs-side button {
+  justify-self: start;
+}
+.dvs-preview {
+  margin: 12px 0;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+.dvs-preview .dvs-diff {
+  color: var(--text-normal);
+}
+.dvs-content .dvs-photo[hidden] {
+  display: none;
+}
+.dvs-content .dvs-diff {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+  user-select: text;
+  -webkit-user-select: text;
+  max-height: 32vh;
+  font-size: var(--font-ui-small);
+  line-height: 1.6;
+  background: var(--background-primary);
+  padding: 10px;
+  border-radius: var(--radius-s);
+  margin: 0;
+}
+.dvs-diff span {
+  display: block;
+  min-height: 1.6em;
+  padding-inline-start: 6px;
+  border-inline-start: 3px solid transparent;
+}
+.dvs-diff .dvs-new {
+  border-color: var(--color-green);
+  background: rgba(var(--color-green-rgb), 0.12);
+}
+.dvs-diff .dvs-old {
+  border-color: var(--color-orange);
+  background: rgba(var(--color-orange-rgb), 0.12);
+}
+.dvs-photo {
+  width: 100%;
+  height: clamp(110px, 23vh, 255px);
+  display: block;
+  object-fit: contain;
+  background: var(--background-primary);
+  border-radius: var(--radius-s);
+}
+.dvs-full {
+  display: block;
+  width: 100%;
+  max-height: 70vh;
+  object-fit: contain;
+}
+.dvs-content .dvs-editor textarea {
+  width: 100%;
+  min-height: 170px;
+  line-height: 1.65;
+  resize: vertical;
+  margin: 13px 0 6px;
+}
+.dvs-content .dvs-outcome {
+  font-size: var(--font-ui-small);
+  color: var(--text-muted);
+  padding: 14px 0;
+  line-height: 1.6;
+}
+.dvs-content .dvs-actions {
+  justify-content: flex-end;
+  padding-top: 12px;
+  border-top: 1px solid var(--background-modifier-border);
+}
+.dvs-content .dvs-error {
+  padding: 12px 0;
+  color: var(--text-error);
+}
+.is-mobile .dvs-content button {
+  min-height: 44px;
+  padding: 7px 10px;
+}
+.is-mobile .dvs-content .dvs-editor textarea {
+  font-size: 16px;
+}
+@media (max-width: 620px) {
+  .dvs-center .dvs-compare:not(.dvs-images) {
+    grid-template-columns: 1fr;
+  }
+  .dvs-center .dvs-side {
+    padding: 8px;
+  }
+  .dvs-center .dvs-images {
+    gap: 7px;
+  }
+  .dvs-center .dvs-images .dvs-name {
+    font-size: var(--font-ui-smaller);
+    min-height: 3.2em;
+  }
+  .dvs-center .dvs-photo {
+    height: 132px;
+  }
+  .dvs-center .dvs-choices {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+  .dvs-center .dvs-diff {
+    max-height: 18vh;
+  }
+}

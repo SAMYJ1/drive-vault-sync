@@ -55,6 +55,8 @@ export async function fixture(
     refreshCount: 0,
     writes: 0,
     badUploadLocation: false,
+    backupFailure: false,
+    trashFailure: false,
     sessions: 0,
   };
   const codes = new Map<string, URL>();
@@ -123,6 +125,30 @@ export async function fixture(
         nextPageToken: files.length > start + 2 ? String(start + 2) : undefined,
         incompleteSearch: fake.incomplete,
       });
+    }
+    if (r.method === "POST" && id?.endsWith("/copy")) {
+      if (fake.backupFailure) return json({}, 503);
+      const old = db.get(id.slice(0, -5));
+      if (!old || old.trashed) return json({}, 404);
+      const data = (await r.json()) as MockFile;
+      if (db.has(data.id)) return json({}, 409);
+      const copy = {
+        ...old,
+        ...data,
+        version: "1",
+        appProperties: { ...old.appProperties, ...data.appProperties },
+      };
+      db.set(data.id, copy);
+      return json(reply(copy));
+    }
+    if (r.method === "PATCH" && id && !u.pathname.startsWith("/upload/")) {
+      if (fake.trashFailure) return json({}, 503);
+      const file = db.get(id);
+      if (!file) return json({}, 404);
+      const patch = (await r.json()) as { trashed: boolean };
+      if (!patch.trashed) return json({}, 400);
+      file.trashed = true;
+      return json(reply(file));
     }
     if (r.method === "GET" && id) {
       const existing = db.get(id);

@@ -1,8 +1,12 @@
+import { Center } from "./center";
+import type { Snapshot, Resolution } from "../shared/conflicts";
 import { isNote } from "../shared/content";
 import { App, Modal, Notice, Platform, Plugin, PluginSettingTab, Setting, TFile } from "obsidian";
 import {
   SyncError,
+  hash,
   ensure,
+  validEntry,
   randomId,
   LOGIN_ACTION,
   type Link,
@@ -81,6 +85,7 @@ class VaultPlugin extends Plugin {
   private requestAgain = false;
   private saves = Promise.resolve();
   private applyingLogin = false;
+  private center?: Center;
   get lab() {
     return __LAB_ONLY__;
   }
@@ -120,13 +125,16 @@ class VaultPlugin extends Plugin {
     this.addSettingTab(this.tab);
     this.badge = this.addStatusBarItem();
     this.ribbon = this.addRibbonIcon("cloud", "Drive 同步", () => this.manual());
-    this.registerDomEvent(this.badge, "click", () => this.manual());
+    this.registerDomEvent(this.badge, "click", () =>
+      this.prefs.state.conflicts.length ? this.openCenter() : this.manual(),
+    );
     this.addCommand({ id: "sync-now", name: "立即同步", callback: () => this.manual() });
     this.addCommand({
       id: "connect-drive",
       name: "使用 Google 登录",
       callback: () => this.action(() => this.login()),
     });
+    this.addCommand({ id: "conflict-center", name: "冲突管理中心", callback: () => this.openCenter() });
     this.addCommand({ id: "status", name: "查看同步状态", callback: () => this.showStatus() });
     this.registerObsidianProtocolHandler(LOGIN_ACTION, (p) =>
       this.action(() => this.complete(p.tx, p.ticket)),
@@ -167,6 +175,7 @@ class VaultPlugin extends Plugin {
   }
   onunload() {
     this.alive = false;
+    this.center?.close();
     window.clearTimeout(this.timer);
   }
   action(run: () => Promise<void>) {
@@ -218,26 +227,87 @@ class VaultPlugin extends Plugin {
     }
     if (s.problems.length > 16)
       container.createDiv({ text: "另有 " + (s.problems.length - 16) + " 项需要处理" });
-    for (const path of s.conflicts.slice(-10)) {
+    if (p.library) {
+      const n = s.pairs?.length ?? s.conflicts.length;
       new Setting(container)
-        .setName("冲突副本")
-        .setDesc(path)
-        .addButton((b) =>
-          b.setButtonText("打开").onClick(async () => {
-            const file = this.app.vault.getAbstractFileByPath(path);
-            if (file instanceof TFile) await this.app.workspace.getLeaf(false).openFile(file);
-            else new Notice("副本可能已移动");
-          }),
+        .setName("冲突管理中心")
+        .setDesc(
+          n ? String(n) + " 项待处理 · 可恢复最近 30 天的版本" : "暂无待处理冲突 · 可恢复最近 30 天的版本",
         )
-        .addButton((b) =>
-          b.setButtonText("已查看").onClick(() => {
-            s.conflicts = s.conflicts.filter((x) => x !== path);
-            void this.persist();
-            this.tab.redraw();
-            b.setDisabled(true);
-          }),
-        );
+        .addButton((b) => b.setButtonText("打开冲突管理中心").onClick(() => this.openCenter()));
+      if (s.lastMerge)
+        container.createDiv({ cls: "dvs-muted", text: "最近自动合并 · " + s.lastMerge.path });
     }
+  }
+  openCenter() {
+    if (!this.client || !this.prefs.library) {
+      new Notice("请先连接云端笔记库");
+      return;
+    }
+    if (!this.center) {
+      this.center = new Center(this.app, this, () => {
+        this.center = undefined;
+      });
+      this.center.open();
+    }
+    return this.center;
+  }
+  remote() {
+    ensure(this.client && this.prefs.library && this.alive, "login_required", 401);
+    return this.client.remote(this.prefs.library, !!this.prefs.attachments);
+  }
+  async refreshIssues() {
+    ensure(!this.running, "busy");
+    await this.sync(true);
+  }
+  private async exclusive<T>(work: () => Promise<T>) {
+    ensure(!this.running, "busy");
+    this.running = true;
+    let result: T;
+    try {
+      result = await work();
+    } finally {
+      this.running = false;
+    }
+    await this.sync(true);
+    return result;
+  }
+  async resolveIssue(d: Resolution) {
+    return this.exclusive(async () => {
+      for (const entry of [d.main, d.variant]) {
+        const content = await this.disk.read(entry.path);
+        ensure((await hash(content)) === entry.hash, "conflict_changed", 409);
+      }
+      const outcome = await this.remote().resolve(d);
+      const expected =
+        d.choice === "variant" ? d.variant.hash : d.text !== undefined ? await hash(d.text) : d.main.hash;
+      ensure(
+        validEntry(outcome.main) &&
+          validEntry(outcome.variant) &&
+          outcome.main.id === d.main.id &&
+          outcome.main.path === d.main.path &&
+          outcome.main.hash === expected &&
+          outcome.variant.id === d.variant.id &&
+          outcome.variant.hash === d.variant.hash &&
+          outcome.variant.path === d.variant.path &&
+          outcome.choice === d.choice,
+        "invalid_receipt",
+        503,
+      );
+      return outcome;
+    });
+  }
+  async restore(version: Snapshot, opId: string) {
+    ensure(this.disk.accepts(version.path), "attachment_disabled");
+    return this.exclusive(async () => {
+      const copy = await this.remote().restore(version.id, opId);
+      ensure(
+        validEntry(copy) && copy.hash === version.hash && copy.path !== version.path,
+        "invalid_receipt",
+        503,
+      );
+      return copy;
+    });
   }
   private wake() {
     if (
@@ -301,15 +371,17 @@ class VaultPlugin extends Plugin {
       this.prefs.dirty = changed || Object.keys(this.prefs.state.pending).length > 0;
       this.prefs.last = Date.now();
       await this.persist();
+      this.center?.synced();
       const issues = report.problems.length;
       if (issues) this.status("有 " + issues + " 项需检查");
       else if (this.prefs.state.conflicts.length)
-        this.status("已保留 " + this.prefs.state.conflicts.length + " 份冲突副本");
+        this.status(this.prefs.state.conflicts.length + " 项冲突待处理");
       else if (changed) this.status("已处理更改，等待复查");
       else if (report.sent) this.status("已上传到 Drive · " + report.sent + " 个文件");
       else if (report.received) this.status("已下载 " + report.received + " 个文件");
       else this.status("已检查 · " + new Date().toLocaleTimeString());
-      if (report.conflicts) new Notice("检测到同时修改，已在笔记库中保留冲突副本。");
+      if (report.merged) new Notice("已自动合并 " + report.merged + " 篇笔记，两份原稿可恢复 30 天");
+      if (report.conflicts) new Notice("发现不同版本，请打开「冲突管理中心」对比。");
       if (
         changed ||
         report.problems.some((x) =>
@@ -485,7 +557,7 @@ class SyncTab extends PluginSettingTab {
     if (p.lab)
       el.createEl("p", {
         cls: "dvs-muted",
-        text: "仅限 DriveSyncLab 测试库。不会导入旧库或自动删除文件。",
+        text: "仅限 DriveSyncLab 测试库。普通删除不会同步，处理冲突后可恢复原稿 30 天。",
       });
     new Setting(el)
       .setName("同步附件")

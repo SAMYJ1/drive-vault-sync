@@ -1,5 +1,5 @@
 import { App, MarkdownView, TFile, TFolder } from "obsidian";
-import { ensure, safePath, hash } from "../shared/protocol";
+import { ensure, safePath, hash, validID, type Entry } from "../shared/protocol";
 import { compatible, equalBytes, isNote, limitFor, type Content } from "../shared/content";
 import type { Disk } from "./engine";
 
@@ -129,6 +129,53 @@ export class ObsidianDisk implements Disk {
       this.verifyOpen(f, previous);
       return next;
     });
+  }
+  private baseHashes = new Map<string, string>();
+  private get baseFolder() {
+    return this.app.vault.configDir + "/plugins/drive-vault-sync/bases";
+  }
+  private basePath(id: string) {
+    ensure(validID(id), "invalid_state");
+    return this.baseFolder + "/" + id + ".txt";
+  }
+  async readBase(entry: Entry) {
+    // A missing or corrupted previous version always falls back to manual review.
+    try {
+      const text = await this.app.vault.adapter.read(this.basePath(entry.id));
+      if ((await hash(text)) === entry.hash) return text;
+    } catch {}
+    this.baseHashes.delete(entry.id);
+    return undefined;
+  }
+  async saveBase(entry: Entry, text: string) {
+    if (!this.active() || this.baseHashes.get(entry.id) === entry.hash) return;
+    try {
+      const a = this.app.vault.adapter;
+      if (!(await a.exists(this.baseFolder))) await a.mkdir(this.baseFolder);
+      if (!this.baseHashes.has(entry.id) && (await this.readBase(entry)) === text) {
+        this.baseHashes.set(entry.id, entry.hash);
+        return;
+      }
+      if ((await hash(text)) !== entry.hash) return;
+      await a.write(this.basePath(entry.id), text);
+      this.baseHashes.set(entry.id, entry.hash);
+    } catch {
+      this.baseHashes.delete(entry.id);
+    }
+  }
+  async forgetBase(id: string) {
+    this.baseHashes.delete(id);
+    const path = this.basePath(id),
+      a = this.app.vault.adapter;
+    if (await a.exists(path)) await a.remove(path);
+  }
+  async retire(path: string, expected: Content) {
+    const f = this.file(path);
+    const data = await this.read(path);
+    this.check(path);
+    ensure(f.path === path && equalBytes(data, expected), "local_changed", 409);
+    await this.app.vault.trash(f, false);
+    this.invalidate(path);
   }
   async move(from: string, to: string, previous: Content) {
     await this.prepare(to);

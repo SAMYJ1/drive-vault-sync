@@ -1,6 +1,17 @@
 import { SyncError } from "../shared/protocol";
 export const messages: Record<string, string> = {
   bad_device_name: "设备名称需要 1 到 48 个字符",
+  upgrade_service: "请先把同步服务升级到 0.3.0 或更新版本",
+  archive_unavailable: "无法验证私有恢复目录，已暂停覆盖",
+  archive_mismatch: "备份内容或权限有变化，已保留原文件",
+  archive_expired: "此版本已过期或无法访问",
+  history_changed: "历史列表有变化，请重新打开历史记录",
+  already_resolved: "这份冲突已在其他设备处理，请同步刷新",
+  variant_changed: "副本在处理期间发生变化，已保留修改，请重新比较",
+  conflict_changed: "文件已有新内容，请先同步再重新比较",
+  nested_conflict: "请先处理副本自身的冲突",
+  invalid_pair: "无法核对两份文件，未进行覆盖",
+  attachment_disabled: "请先在本机启用附件同步",
   invalid_origin: "请填写自己的 HTTPS 同步服务地址",
   not_configured: "服务还未配置好 Google 登录",
   login_expired: "登录已过期或打开了其他笔记库，请在本机重试",

@@ -1,3 +1,4 @@
+import type { Resolution } from "./conflicts";
 import { mime, MAX_TEXT, type Content } from "./content";
 export const MAX_SIZE = MAX_TEXT;
 export const MAX_FILES = 3000;
@@ -10,11 +11,16 @@ export type Mutation = {
   path: string;
   content: Content;
   base: Entry | null;
+  conflictOf?: string;
 };
 export type Action =
   | { kind: "libraries" }
   | { kind: "createLibrary"; name: string; opId: string }
-  | { kind: "list"; library: string; includeAttachments?: boolean }
+  | { kind: "list"; library: string; includeAttachments?: boolean; center?: boolean }
+  | { kind: "history"; library: string; cursor?: string; query?: string }
+  | { kind: "preview"; library: string; snapshot: string }
+  | { kind: "restore"; library: string; snapshot: string; opId: string }
+  | { kind: "resolve"; library: string; resolution: Resolution }
   | { kind: "read"; library: string; entry: Entry }
   | { kind: "write"; library: string; change: Mutation }
   | { kind: "devices" }

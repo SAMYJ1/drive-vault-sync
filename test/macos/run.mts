@@ -165,7 +165,9 @@ try {
     );
     assert.doesNotMatch(state, /离线编辑|lab-refresh|verifier|lab-access|"secret"/);
   }
-  for (const x of [...lab.db.values()].filter((x) => x.body)) {
+  for (const x of [...lab.db.values()].filter(
+    (x) => x.body && !x.trashed && x.appProperties.dvsType === "note",
+  )) {
     for (const side of ["A", "B"]) assert.equal(fs.readFileSync(join(vault(side), x.name), "utf8"), x.body);
   }
   console.log("DUAL-CONFLICT PASS");
@@ -184,7 +186,10 @@ try {
     both(stage);
     for (const side of ["A", "B"]) await poll(side, stage);
   }
-  const assets = () => [...lab.db.values()].filter((x) => x.name.endsWith(".png"));
+  const assets = () =>
+    [...lab.db.values()].filter(
+      (x) => x.name.endsWith(".png") && !x.trashed && x.appProperties.dvsType === "attachment",
+    );
   assert.equal(assets().length, 2);
   assert.equal(new Set(assets().map((x) => x.sha256Checksum)).size, 2);
   for (const asset of assets())
@@ -194,6 +199,32 @@ try {
     }
   console.log("DUAL-ATTACHMENT PASS");
   const mobile = await lab.connect();
+  both("review");
+  for (const side of ["A", "B"]) assert.equal((await poll(side, "reviewing")).count, 2);
+  const listing = await mobile.api({ kind: "list", library: a.id, includeAttachments: true, center: true });
+  const issue = listing.conflicts.find((c) => c.main.path === "联调笔记.md");
+  await mobile.api({
+    kind: "resolve",
+    library: a.id,
+    resolution: {
+      opId: random(),
+      main: issue.main,
+      variant: issue.variant,
+      choice: "merge",
+      text: "已处理的两端稿件",
+    },
+  });
+  both("reviewResult");
+  const [open, editing] = await Promise.all([poll("A", "reviewResult"), poll("B", "reviewResult")]);
+  for (const r of [open, editing]) {
+    assert.equal(r.count, 1);
+    assert.equal(r.text, "已处理的两端稿件");
+    assert.deepEqual(r.problems, []);
+  }
+  assert.equal(open.visible, "待处理 · 1");
+  assert.equal(editing.preserved, "未提交的合并稿");
+  assert.match(editing.warning, /已处理/);
+  console.log("LIVE CENTER PASS");
   await mobile.api({
     kind: "write",
     library: a.id,
