@@ -53,13 +53,14 @@ const minute = 60000;
 const validProof = (x: unknown): x is string => typeof x === "string" && /^[a-zA-Z0-9_-]{43}$/.test(x);
 
 async function readJSON(request: Request) {
+  const limit = new URL(request.url).pathname === "/v1/sync" ? MAX_SIZE * 6 + 16000 : 8192;
   ensure(
     request.headers.get("content-type")?.split(";")[0].trim() === "application/json",
     "json_required",
     415,
   );
   const declared = request.headers.get("content-length");
-  ensure(!declared || Number(declared) < MAX_SIZE * 6 + 16000, "too_large", 413);
+  ensure(!declared || Number(declared) <= limit, "too_large", 413);
   const input = request.body?.getReader();
   ensure(input);
   let length = 0,
@@ -69,7 +70,7 @@ async function readJSON(request: Request) {
     const { value, done } = await input.read();
     if (done) break;
     length += value.byteLength;
-    ensure(length < MAX_SIZE * 6 + 16000, "too_large", 413);
+    ensure(length <= limit, "too_large", 413);
     str += decode.decode(value, { stream: true });
   }
   let obj;

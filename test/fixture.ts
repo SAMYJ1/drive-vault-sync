@@ -35,6 +35,8 @@ export async function fixture(persist?: string, publicOrigin = "https://lab.inva
     issued: 0,
     offline: false,
     dropNext: false,
+    rateLimited: false,
+    hideFile: "",
     incomplete: false,
     missingScope: false,
     revoked: false,
@@ -97,7 +99,9 @@ export async function fixture(persist?: string, publicOrigin = "https://lab.inva
       const query = u.searchParams.get("q")!;
       const value = query.split("value='")[1]?.split("'")[0];
       const k = query.includes("'dvsType'") ? "dvsType" : "dvsRoot";
-      const files = [...db.values()].filter((x) => !x.trashed && x.appProperties[k] === value);
+      const files = [...db.values()].filter(
+        (x) => x.id !== fake.hideFile && !x.trashed && x.appProperties[k] === value,
+      );
       const start = Number(u.searchParams.get("pageToken") || 0);
       return json({
         files: files.slice(start, start + 2).map(reply),
@@ -112,6 +116,7 @@ export async function fixture(persist?: string, publicOrigin = "https://lab.inva
       return json(reply(existing));
     }
     if (u.pathname.startsWith("/upload/")) {
+      if (fake.rateLimited) return json({}, 429);
       const boundary = r.headers.get("content-type")!.split("boundary=")[1];
       const chunks = (await r.text()).split("--" + boundary);
       const data = JSON.parse(chunks[1].split("\r\n\r\n")[1]);

@@ -93,3 +93,64 @@ test("lost confirmation, SQLite restart, replay without a second Drive upload", 
   assert.equal(lab.fake.writes, 1);
   assert.equal((await a.api({ kind: "read", library: library.id, entry: receipt.entry })).content, "test");
 });
+
+test("a stale Drive list must not permit the same path to be created twice", async (t) => {
+  const lab = await fixture();
+  t.after(() => lab.dispose());
+  const a = await lab.connect(),
+    b = await lab.connect();
+  const { library } = await a.api({ kind: "createLibrary", name: "Demo", opId: randomId() });
+  const post = (content: string) => ({
+    kind: "write",
+    library: library.id,
+    change: { base: null, opId: randomId(), path: "note.md", content },
+  });
+  const first = (await a.api(post("first"))).entry;
+  lab.fake.hideFile = first.id;
+  const retry = await b.api(post("second"), 409);
+  assert.equal(retry.error, "conflict");
+  assert.equal(lab.fake.writes, 1);
+  lab.fake.hideFile = "";
+  const moved = await a.api({
+    kind: "write",
+    library: library.id,
+    change: { base: first, opId: randomId(), path: "moved.md", content: "first" },
+  });
+  assert.equal(moved.entry.id, first.id);
+  const replacement = await a.api(post("new file at old name"));
+  assert.notEqual(replacement.entry.id, first.id);
+});
+
+test("a rate-limited upload can be followed by a newer local edit", async (t) => {
+  const lab = await fixture();
+  t.after(() => lab.dispose());
+  const a = await lab.connect();
+  const { library } = await a.api({ kind: "createLibrary", name: "Demo", opId: randomId() });
+  const submit = (content: string) => ({
+    kind: "write",
+    library: library.id,
+    change: { path: "note.md", content, base: null, opId: randomId() },
+  });
+  lab.fake.rateLimited = true;
+  await a.api(submit("unsent"), 429);
+  lab.fake.rateLimited = false;
+  const saved = await a.api(submit("newer"));
+  assert.equal(lab.db.get(saved.entry.id)?.body, "newer");
+  assert.equal(lab.fake.writes, 1);
+});
+
+test("reject bulky login requests before consuming device state", async (t) => {
+  const lab = await fixture();
+  t.after(() => lab.dispose());
+  assert.equal(
+    (
+      await lab.dispatch("/v1/login", {
+        challenge: randomId(),
+        vault: "Lab",
+        deviceName: "Mac",
+        extra: "x".repeat(17000),
+      })
+    ).status,
+    413,
+  );
+});

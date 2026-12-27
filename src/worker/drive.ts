@@ -45,6 +45,7 @@ type Intent = {
   hash: string;
   locks: string[];
   outcome?: Entry;
+  priorNameLock?: string;
 };
 type Tree = { entries: Entry[]; dirs: Map<string, string>; byId: Map<string, Item> };
 const api = "https://www.googleapis.com/drive/v3/files";
@@ -105,13 +106,15 @@ export class Drive {
     if (!response.ok) {
       const status = response.status;
       if (status === 401) throw new SyncError("google_access_expired", 401);
-      if (status === 429 || status >= 500 || status === 408) throw new SyncError("drive_busy", 503);
+      // A rejected quota request did not commit. Uncertain 5xx results stay journaled.
+      if (status === 429) throw new SyncError("drive_busy", 429);
+      if (status >= 500 || status === 408) throw new SyncError("drive_busy", 503);
       if (status === 403) {
         const e = (await response.json().catch(() => null)) as {
           error?: { errors?: { reason?: string }[] };
         } | null;
         if (e?.error?.errors?.some((v) => v.reason?.toLowerCase().includes("ratelimit")))
-          throw new SyncError("drive_busy", 503);
+          throw new SyncError("drive_busy", 429);
         throw new SyncError("drive_access_denied", 403);
       }
       if (status === 404) throw new SyncError("file_unavailable", 409);
@@ -297,6 +300,12 @@ export class Drive {
     this.store.transaction(() => {
       this.store.set("op:" + intent.marker, receipt, Date.now() + 30 * 86400000);
       for (const lock of intent.locks) this.store.del(lock);
+      // File searches can lag behind successful uploads. A second device must not
+      // allocate another ID at a path just committed by the first one.
+      this.store.set("recent:" + intent.locks[0], outcome.id, Date.now() + 10 * minutes);
+      if (intent.priorNameLock && this.store.get<string>("recent:" + intent.priorNameLock) === outcome.id) {
+        this.store.del("recent:" + intent.priorNameLock);
+      }
     });
     return { entry: outcome };
   }
@@ -356,6 +365,8 @@ export class Drive {
       "conflict",
       409,
     );
+    const recentId = this.store.get<string>("recent:" + locks[0]);
+    ensure(!recentId || recentId === c.base?.id, "conflict", 409);
     let existing: Item | undefined;
     if (c.base) {
       const base = c.base,
@@ -414,7 +425,9 @@ export class Drive {
       boundary +
       "--\r\n";
     headers.set("Content-Type", "multipart/related; boundary=" + boundary);
-    const intent: Intent = { id, stamp, marker, path: c.path, hash: dataHash, locks };
+    const priorNameLock =
+      c.base && key(c.base.path) !== key(c.path) ? "path:" + root + ":" + key(c.base.path) : undefined;
+    const intent: Intent = { id, stamp, marker, path: c.path, hash: dataHash, locks, priorNameLock };
     this.store.transaction(() => {
       this.store.set("op:" + marker, intent);
       for (const lock of locks) this.store.set(lock, marker);
