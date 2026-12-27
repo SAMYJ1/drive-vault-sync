@@ -1,0 +1,10 @@
+{
+  "id": "drive-vault-sync",
+  "name": "Drive Vault Sync",
+  "version": "0.1.0",
+  "minAppVersion": "1.11.4",
+  "description": "Sync Markdown notes with Google Drive through your own Cloudflare Worker, with offline support and conflict copies.",
+  "author": "SAMYJ1",
+  "authorUrl": "https://github.com/SAMYJ1",
+  "isDesktopOnly": false
+}
