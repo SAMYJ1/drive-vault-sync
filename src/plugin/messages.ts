@@ -1,0 +1,48 @@
+import { SyncError } from "../shared/protocol";
+export const messages: Record<string, string> = {
+  invalid_origin: "请填写自己的 HTTPS 同步服务地址",
+  not_configured: "服务还未配置好 Google 登录",
+  login_expired: "登录已过期或打开了其他笔记库，请在本机重试",
+  login_required: "请先登录 Google",
+  device_revoked: "设备授权已撤销或到期，请重新登录",
+  wrong_account: "账号与此库不匹配，已停止同步",
+  reauthorize: "Google 授权已过期，请使用原账号重新登录",
+  drive_permission_required: "登录时需要允许访问应用创建的文件",
+  account_denied: "此部署不允许该 Google 账号",
+  drive_access_denied: "请检查 Drive 权限和剩余空间",
+  local_changed: "笔记又有改动，稍后重试",
+  local_busy: "有尚未保存的编辑，稍后重试",
+  conflict: "远端版本变化，稍后重新比对",
+  name_taken: "同名文件占用，请检查路径",
+  duplicate_path: "目录存在同名或大小写冲突",
+  unsafe_path: "遇到不安全或不兼容的路径",
+  scope_changed: "文件权限或目录已改变，已暂停",
+  incomplete_list: "远端清单不完整，稍后重试",
+  remote_loss: "远端文件异常减少，已停止写入，请先检查 Drive",
+  missing_local: "本机文件缺失，保留云端原件",
+  missing_remote: "云端文件缺失，保留本机原件",
+  library_unavailable: "无法访问原云端库，不会创建替代库",
+  too_large: "超出单篇 1 MiB 的限制",
+  library_too_large: "已超过小型笔记库的数量上限",
+  file_unavailable: "远端文件无法访问",
+  file_changed: "远端文件有新版本，将重新比对",
+  write_uncertain: "正在核对上次写入，暂不覆盖",
+  drive_busy: "Google Drive 暂时繁忙，稍后重试",
+  drive_unavailable: "暂时无法连接 Google Drive",
+  timeout: "连接超时，保留待同步项",
+  network: "网络未连接，保留待同步项",
+  invalid_state: "同步记录异常，请先备份本机笔记",
+  invalid_receipt: "上传回执不完整，未确认成功",
+  stopped: "同步已停止",
+  service_unavailable: "同步服务暂时不可用",
+  not_text: "文件不是有效的 Markdown 文本",
+  empty_only: "请使用空白测试库",
+  unsafe_endpoint: "本机凭证与服务地址不匹配",
+  busy: "同步进行中，请稍后再试",
+  pending_changes: "有待处理的本机改动",
+};
+export function describe(e: unknown) {
+  return e instanceof SyncError
+    ? (messages[e.code] ?? "同步未完成（" + e.code + "）")
+    : "同步未完成，请检查网络和笔记库";
+}

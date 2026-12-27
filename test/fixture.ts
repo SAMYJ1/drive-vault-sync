@@ -1,0 +1,254 @@
+import { Miniflare, Request as MFRequest, Response as MFResponse } from "miniflare";
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { readFileSync } from "node:fs";
+import { challenge, randomId, hash } from "../src/shared/protocol";
+import assert from "node:assert/strict";
+type MockFile = {
+  id: string;
+  version: string;
+  name: string;
+  parents: string[];
+  mimeType: string;
+  appProperties: Record<string, string>;
+  shared: boolean;
+  trashed: boolean;
+  ownedByMe: boolean;
+  size?: string;
+  sha256Checksum?: string;
+  body?: string;
+};
+const json = (o: unknown, status = 200) => MFResponse.json(o, { status });
+const reply = ({ body, ...file }: MockFile) => file;
+const scope = "https://www.googleapis.com/auth/drive.file";
+export async function fixture(persist?: string, publicOrigin = "https://lab.invalid") {
+  const keys = await generateKeyPair("RS256", { extractable: true });
+  const jwk = { ...(await exportJWK(keys.publicKey)), kid: "local", alg: "RS256", use: "sig" };
+  const env = {
+    APP_ORIGIN: publicOrigin,
+    ALLOWED_EMAIL: "owner@example.invalid",
+    WRAP_KEY: randomId(),
+    GOOGLE_CLIENT_ID: "test-client",
+    GOOGLE_CLIENT_SECRET: randomId(),
+  };
+  const db = new Map<string, MockFile>();
+  const fake = {
+    issued: 0,
+    offline: false,
+    dropNext: false,
+    incomplete: false,
+    missingScope: false,
+    revoked: false,
+    replaceEmail: "",
+    skipRefresh: false,
+    writes: 0,
+  };
+  const codes = new Map<string, URL>();
+  const mock = async (r: MFRequest): Promise<MFResponse> => {
+    const u = new URL(r.url);
+    if (u.href === "https://www.googleapis.com/oauth2/v3/certs") return json({ keys: [jwk] });
+    if (u.href === "https://oauth2.googleapis.com/revoke") {
+      fake.revoked = true;
+      return json({});
+    }
+    if (u.href === "https://oauth2.googleapis.com/token") {
+      const p = new URLSearchParams(await r.text());
+      if (p.get("client_id") !== "test-client" || p.get("client_secret") !== env.GOOGLE_CLIENT_SECRET)
+        return json({ error: "invalid_client" }, 400);
+      if (p.get("grant_type") === "refresh_token") {
+        if (fake.revoked || p.get("refresh_token") !== "lab-refresh")
+          return json({ error: "invalid_grant" }, 400);
+        return json({ access_token: "lab-access", expires_in: 3600, scope });
+      }
+      const code = p.get("code")!;
+      const auth = codes.get(code);
+      if (
+        !auth ||
+        auth.searchParams.get("code_challenge") !== (await challenge(p.get("code_verifier")!)) ||
+        auth.searchParams.get("redirect_uri") !== p.get("redirect_uri")
+      )
+        return json({ error: "invalid_grant" }, 400);
+      codes.delete(code);
+      const token = await new SignJWT({
+        email: fake.replaceEmail || env.ALLOWED_EMAIL,
+        email_verified: true,
+        nonce: auth.searchParams.get("nonce"),
+      })
+        .setProtectedHeader({ alg: "RS256", kid: "local" })
+        .setSubject("lab-account")
+        .setAudience("test-client")
+        .setIssuer("https://accounts.google.com")
+        .setIssuedAt()
+        .setExpirationTime("5m")
+        .sign(keys.privateKey);
+      fake.issued++;
+      return json({
+        id_token: token,
+        access_token: "lab-access",
+        refresh_token: fake.skipRefresh ? undefined : "lab-refresh",
+        scope: fake.missingScope ? "email" : scope,
+      });
+    }
+    if (u.hostname !== "www.googleapis.com" || r.headers.get("authorization") !== "Bearer lab-access")
+      return json({}, 401);
+    if (fake.offline) return json({}, 503);
+    if (u.pathname.endsWith("/generateIds")) return json({ ids: [randomId()] });
+    const id = u.pathname.split("/files/")[1];
+    if (r.method === "GET" && !id) {
+      const query = u.searchParams.get("q")!;
+      const value = query.split("value='")[1]?.split("'")[0];
+      const k = query.includes("'dvsType'") ? "dvsType" : "dvsRoot";
+      const files = [...db.values()].filter((x) => !x.trashed && x.appProperties[k] === value);
+      const start = Number(u.searchParams.get("pageToken") || 0);
+      return json({
+        files: files.slice(start, start + 2).map(reply),
+        nextPageToken: files.length > start + 2 ? String(start + 2) : undefined,
+        incompleteSearch: fake.incomplete,
+      });
+    }
+    if (r.method === "GET" && id) {
+      const existing = db.get(id);
+      if (!existing) return json({}, 404);
+      if (u.searchParams.get("alt") === "media") return new MFResponse(existing.body ?? "");
+      return json(reply(existing));
+    }
+    if (u.pathname.startsWith("/upload/")) {
+      const boundary = r.headers.get("content-type")!.split("boundary=")[1];
+      const chunks = (await r.text()).split("--" + boundary);
+      const data = JSON.parse(chunks[1].split("\r\n\r\n")[1]);
+      const body = chunks[2].slice(chunks[2].indexOf("\r\n\r\n") + 4, -2);
+      const target = id ?? data.id;
+      const prev = db.get(target);
+      if (prev && r.method === "POST") return json({}, 409);
+      if (r.method === "PATCH" && !prev) return json({}, 404);
+      const parents = u.searchParams.has("addParents")
+        ? [u.searchParams.get("addParents")!]
+        : (prev?.parents ?? data.parents);
+      const file: MockFile = {
+        ...data,
+        id: target,
+        shared: false,
+        ownedByMe: true,
+        trashed: false,
+        version: String(Number(prev?.version ?? 0) + 1),
+        body,
+        size: String(new TextEncoder().encode(body).length),
+        sha256Checksum: await hash(body),
+        parents,
+      };
+      db.set(target, file);
+      fake.writes++;
+      if (fake.dropNext) {
+        fake.dropNext = false;
+        return json({}, 503);
+      }
+      return json(reply(file));
+    }
+    if (r.method === "POST" && !id) {
+      const item = (await r.json()) as MockFile;
+      if (db.has(item.id)) return json({}, 409);
+      const obj = {
+        ...item,
+        version: "1",
+        ownedByMe: true,
+        trashed: false,
+        shared: false,
+        parents: item.parents ?? ["top-root"],
+      };
+      db.set(obj.id, obj);
+      return json(obj);
+    }
+    return json({}, 400);
+  };
+  const start = () =>
+    new Miniflare({
+      host: "127.0.0.1",
+      name: "vault-test",
+      script: readFileSync("dist/worker.mjs", "utf8"),
+      modules: true,
+      compatibilityDate: "2026-07-21",
+      bindings: env,
+      cf: false,
+      outboundService: mock,
+      durableObjects: { COORDINATORS: { className: "VaultCoordinator", useSQLite: true } },
+      durableObjectsPersist: persist ?? false,
+    });
+  let mf = start();
+  await mf.ready;
+  const dispatch = (path: string, body?: unknown, auth?: string, cookie?: string) =>
+    mf.dispatchFetch(publicOrigin + path, {
+      method: body ? "POST" : "GET",
+      redirect: "manual",
+      body: body ? JSON.stringify(body) : undefined,
+      headers: {
+        "Content-Type": "application/json",
+        ...(auth ? { authorization: "Bearer " + auth } : {}),
+        ...(cookie ? { cookie } : {}),
+      },
+    });
+  const issue = (google: URL) => {
+    const code = randomId();
+    codes.set(code, google);
+    return "/oauth/callback?state=" + google.searchParams.get("state") + "&code=" + code;
+  };
+  const browser = async (tx: string, wrongCookie = false) => {
+    const open = await dispatch("/oauth/start?tx=" + tx);
+    assert.equal(open.status, 302);
+    const google = new URL(open.headers.get("location")!);
+    assert.equal(google.origin, "https://accounts.google.com");
+    assert.equal(google.searchParams.get("scope"), "openid email " + scope);
+    const cookie = open.headers.get("set-cookie")!.split(";")[0];
+    return dispatch(issue(google), undefined, undefined, wrongCookie ? "" : cookie);
+  };
+  const begin = async () => {
+    const verifier = randomId();
+    const req = await dispatch("/v1/login", {
+      vault: "DriveSyncLab",
+      deviceName: "Test device",
+      challenge: await challenge(verifier),
+    });
+    assert.equal(req.status, 200);
+    const { tx } = (await req.json()) as { tx: string };
+    return { tx, verifier };
+  };
+  const handoff = async () => {
+    const { tx, verifier } = await begin();
+    const res = await browser(tx);
+    const html = await res.text();
+    assert.equal(res.status, 200, html.slice(-280));
+    assert(!html.includes("lab-refresh") && !html.includes("lab-access"));
+    const ticket = html.match(/ticket=([\w-]+)/)![1];
+    return { tx, ticket, verifier };
+  };
+  const connect = async () => {
+    const link = await dispatch("/v1/exchange", await handoff());
+    assert.equal(link.status, 200);
+    const { device, secret } = (await link.json()) as { device: string; secret: string };
+    const session = await dispatch("/v1/session", {}, device + "." + secret);
+    assert.equal(session.status, 200);
+    const { access } = (await session.json()) as { access: string };
+    const api = async (body: unknown, status = 200) => {
+      const res = await dispatch("/v1/sync", body, device + "." + access);
+      const data = (await res.json()) as Record<string, any>;
+      assert.equal(res.status, status, JSON.stringify(data).slice(0, 160));
+      return data;
+    };
+    return { device, secret, api };
+  };
+  return {
+    db,
+    fake,
+    dispatch,
+    begin,
+    browser,
+    connect,
+    handoff,
+    issue,
+    dispose: () => mf.dispose(),
+    url: () => mf.ready,
+    restart: async () => {
+      await mf.dispose();
+      mf = start();
+      await mf.ready;
+    },
+  };
+}

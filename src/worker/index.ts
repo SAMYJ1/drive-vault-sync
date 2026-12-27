@@ -1,0 +1,348 @@
+import { DurableObject } from "cloudflare:workers";
+import {
+  SyncError,
+  ensure,
+  challenge,
+  hash,
+  randomId,
+  validID,
+  LOGIN_ACTION,
+  MAX_SIZE,
+  type Action,
+} from "../shared/protocol";
+import {
+  configured,
+  googleLink,
+  parseCookie,
+  redeemGoogle,
+  refreshGoogle,
+  revokeGoogle,
+  safeEqual,
+  seal,
+  unseal,
+  type Grant,
+  type Secrets,
+} from "./google";
+import { landing, page, redirect, response } from "./page";
+import { Drive } from "./drive";
+
+type Env = Secrets & { COORDINATORS?: DurableObjectNamespace<VaultCoordinator> };
+type Flow = {
+  challenge: string;
+  deviceName: string;
+  vault: string;
+  until: number;
+  stage: "new" | "google" | "ticket";
+  cookie?: string;
+  pkce?: string;
+  nonce?: string;
+  ticket?: string;
+  grant?: string;
+};
+type Owner = { sub: string; email: string; token: string; needsLogin?: boolean };
+type Session = {
+  id: string;
+  name: string;
+  proof: string;
+  expires: number;
+  access?: string;
+  until?: number;
+};
+const cookieName = "__Host-drive-flow";
+const minute = 60000;
+const validProof = (x: unknown): x is string => typeof x === "string" && /^[a-zA-Z0-9_-]{43}$/.test(x);
+
+async function readJSON(request: Request) {
+  ensure(
+    request.headers.get("content-type")?.split(";")[0].trim() === "application/json",
+    "json_required",
+    415,
+  );
+  const declared = request.headers.get("content-length");
+  ensure(!declared || Number(declared) < MAX_SIZE * 6 + 16000, "too_large", 413);
+  const input = request.body?.getReader();
+  ensure(input);
+  let length = 0,
+    str = "";
+  const decode = new TextDecoder("utf-8", { fatal: true });
+  while (true) {
+    const { value, done } = await input.read();
+    if (done) break;
+    length += value.byteLength;
+    ensure(length < MAX_SIZE * 6 + 16000, "too_large", 413);
+    str += decode.decode(value, { stream: true });
+  }
+  let obj;
+  try {
+    obj = JSON.parse(str + decode.decode());
+  } catch {
+    throw new SyncError("bad_json");
+  }
+  ensure(obj && typeof obj === "object" && !Array.isArray(obj));
+  return obj;
+}
+
+export class VaultCoordinator extends DurableObject<Env> {
+  private sql = this.ctx.storage.sql;
+  private tail = Promise.resolve();
+  private access?: { access: string; until: number };
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.sql.exec("CREATE TABLE IF NOT EXISTS state (k TEXT PRIMARY KEY,v TEXT NOT NULL,expires INTEGER)");
+    this.sql.exec("CREATE INDEX IF NOT EXISTS expiry ON state(expires)");
+  }
+  get<T>(id: string): T | undefined {
+    const row = this.sql
+      .exec("SELECT v FROM state WHERE k=? AND (expires IS NULL OR expires>?)", id, Date.now())
+      .toArray()[0];
+    if (row) return JSON.parse(String(row.v));
+  }
+  set(id: string, value: unknown, expires: number | null = null) {
+    this.sql.exec("INSERT OR REPLACE INTO state VALUES (?,?,?)", id, JSON.stringify(value), expires);
+  }
+  del(id: string) {
+    this.sql.exec("DELETE FROM state WHERE k=?", id);
+  }
+  fetch(req: Request): Promise<Response> {
+    const pending = this.tail.then(() => this.handle(req));
+    this.tail = pending.then(
+      () => undefined,
+      () => undefined,
+    );
+    return pending.catch((error) => {
+      const fault = error instanceof SyncError ? error : new SyncError("service_unavailable", 503);
+      if (req.method === "GET")
+        return page(
+          "未完成登录",
+          "请返回插件重新登录。若已过期，请重新发起授权。\n" + fault.code,
+          fault.status,
+        );
+      return response({ error: fault.code }, fault.status);
+    });
+  }
+  private async handle(req: Request) {
+    const { pathname: p, searchParams: q } = new URL(req.url);
+    this.sql.exec("DELETE FROM state WHERE expires IS NOT NULL AND expires<=?", Date.now());
+    const owner = this.get<Owner>("owner");
+    if (p === "/v1/login") {
+      const b = await readJSON(req);
+      ensure(
+        validProof(b.challenge) &&
+          typeof b.deviceName === "string" &&
+          b.deviceName.length <= 64 &&
+          typeof b.vault === "string" &&
+          b.vault.length <= 180,
+      );
+      const count = this.get<number>("limit") ?? 0;
+      ensure(count < 40, "rate_limit", 429);
+      this.set("limit", count + 1, (Math.floor(Date.now() / minute) + 1) * minute);
+      const tx = randomId();
+      const flow: Flow = {
+        challenge: b.challenge,
+        deviceName: b.deviceName,
+        vault: b.vault,
+        until: Date.now() + 5 * minute,
+        stage: "new",
+      };
+      this.set("tx:" + tx, flow, flow.until);
+      return response({ tx, until: flow.until });
+    }
+    if (p === "/oauth/start") {
+      const tx = q.get("tx");
+      ensure(validProof(tx));
+      const flow = this.get<Flow>("tx:" + tx);
+      ensure(flow?.stage === "new", "login_expired", 410);
+      const cookie = randomId(),
+        pkce = randomId(),
+        nonce = randomId();
+      const state = randomId();
+      const url = await googleLink(this.env, state, nonce, pkce, !owner || !!owner.needsLogin);
+      this.set("state:" + state, tx, flow.until);
+      this.set(
+        "tx:" + tx,
+        { ...flow, stage: "google", cookie: await hash(cookie), pkce, nonce },
+        flow.until,
+      );
+      return redirect(
+        url,
+        cookieName + "=" + cookie + "; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=300",
+      );
+    }
+    if (p === "/oauth/callback") {
+      const state = q.get("state");
+      ensure(validProof(state), "login_expired", 410);
+      const tx = this.get<string>("state:" + state);
+      const flow = tx ? this.get<Flow>("tx:" + tx) : undefined;
+      const cookie = parseCookie(req, cookieName);
+      ensure(
+        flow?.stage === "google" && cookie && flow.cookie && safeEqual(flow.cookie, await hash(cookie)),
+        "login_expired",
+        410,
+      );
+      this.del("state:" + state);
+      this.del("tx:" + tx);
+      const code = q.get("code");
+      ensure(code && !q.has("error"), "login_cancelled", 403);
+      const grant = await redeemGoogle(this.env, code, flow.nonce!, flow.pkce!);
+      ensure(!owner || grant.sub === owner.sub, "account_denied", 403);
+      ensure(grant.refresh || (owner && !owner.needsLogin), "grant_missing", 403);
+      const ticket = randomId(),
+        until = Date.now() + 90000;
+      this.set(
+        "tx:" + tx,
+        {
+          stage: "ticket",
+          challenge: flow.challenge,
+          deviceName: flow.deviceName,
+          ticket: await hash(ticket),
+          grant: await seal(this.env.WRAP_KEY, JSON.stringify(grant), "login:" + tx),
+          until,
+        },
+        until,
+      );
+      const href =
+        "obsidian://" + LOGIN_ACTION + "?" + new URLSearchParams({ vault: flow.vault, tx: tx!, ticket });
+      const result = page(
+        "Google 已授权",
+        "只在刚刚发起登录的设备上打开。请在 90 秒内返回 Obsidian 完成连接。\n\n设备 · " + flow.deviceName,
+        200,
+        href,
+      );
+      result.headers.set("Set-Cookie", cookieName + "=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
+      return result;
+    }
+    if (p !== "/v1/exchange" && !req.headers.has("authorization"))
+      throw new SyncError("login_required", 401);
+    const b = await readJSON(req);
+    if (p === "/v1/exchange") {
+      ensure(validProof(b.ticket) && validProof(b.tx) && validProof(b.verifier));
+      const flow = this.get<Flow>("tx:" + b.tx);
+      ensure(
+        flow?.stage === "ticket" &&
+          flow.ticket &&
+          flow.grant &&
+          safeEqual(flow.ticket, await hash(b.ticket)) &&
+          safeEqual(flow.challenge, await challenge(b.verifier)),
+        "login_expired",
+        410,
+      );
+      const grant = JSON.parse(await unseal(this.env.WRAP_KEY, flow.grant, "login:" + b.tx)) as Grant;
+      ensure(!owner || owner.sub === grant.sub, "account_denied", 403);
+      const token = grant.refresh
+        ? await seal(this.env.WRAP_KEY, grant.refresh, "grant:" + grant.sub)
+        : owner?.token;
+      ensure(token && flow.until > Date.now(), "login_expired", 410);
+      const id = randomId(),
+        secret = randomId(),
+        proof = await hash(secret);
+      const session: Session = { id, proof, name: flow.deviceName, expires: Date.now() + 90 * 86400000 };
+      this.ctx.storage.transactionSync(() => {
+        this.del("tx:" + b.tx);
+        this.set("owner", { email: grant.email, sub: grant.sub, token });
+        this.set("device:" + id, session, session.expires);
+      });
+      this.access = undefined;
+      return response({ device: id, secret, account: await hash(grant.sub), email: grant.email });
+    }
+    const auth = req.headers.get("authorization")?.match(/^Bearer ([\w-]{43})\.([\w-]{43})$/);
+    ensure(auth && owner, "login_required", 401);
+    const s = this.get<Session>("device:" + auth[1]);
+    ensure(s, "device_revoked", 401);
+    const supplied = await hash(auth[2]);
+    if (p === "/v1/session") {
+      ensure(safeEqual(s.proof, supplied), "device_revoked", 401);
+      const access = randomId();
+      s.access = await hash(access);
+      s.until = Date.now() + 15 * minute;
+      this.set("device:" + s.id, s, s.expires);
+      return response({ access, until: s.until, account: await hash(owner.sub) });
+    }
+    ensure(
+      s.access && s.until && s.until > Date.now() && safeEqual(s.access, supplied),
+      "session_expired",
+      401,
+    );
+    const a = b as Action;
+    if (a.kind === "devices") {
+      const devices = this.sql
+        .exec("SELECT v FROM state WHERE k LIKE 'device:%'")
+        .toArray()
+        .map((row) => {
+          const { id, name, expires } = JSON.parse(String(row.v)) as Session;
+          return { id, name, expires, current: s.id === id };
+        });
+      return response({ devices });
+    }
+    if (a.kind === "revoke") {
+      ensure(validProof(a.device));
+      this.del("device:" + a.device);
+      return response({ ok: true });
+    }
+    if (a.kind === "disconnect") {
+      await revokeGoogle(await unseal(this.env.WRAP_KEY, owner.token, "grant:" + owner.sub));
+      this.access = undefined;
+      this.sql.exec(
+        "DELETE FROM state WHERE k='owner' OR k LIKE 'device:%' OR k LIKE 'tx:%' OR k LIKE 'state:%'",
+      );
+      return response({ ok: true });
+    }
+    ensure(!owner.needsLogin, "reauthorize", 401);
+    if (!this.access || this.access.until < Date.now()) {
+      try {
+        const t = await refreshGoogle(
+          this.env,
+          await unseal(this.env.WRAP_KEY, owner.token, "grant:" + owner.sub),
+        );
+        if (t.replacement)
+          this.set("owner", {
+            ...owner,
+            token: await seal(this.env.WRAP_KEY, t.replacement, "grant:" + owner.sub),
+          });
+        this.access = { access: t.access, until: t.until };
+      } catch (e) {
+        if (e instanceof SyncError && e.code === "reauthorize")
+          this.set("owner", { ...owner, needsLogin: true });
+        throw e;
+      }
+    }
+    const store = {
+      get: <T>(k: string) => this.get<T>(k),
+      set: (k: string, v: unknown, e?: number) => this.set(k, v, e),
+      del: (k: string) => this.del(k),
+      transaction: (f: () => void) => this.ctx.storage.transactionSync(f),
+    };
+    try {
+      return response(await new Drive(this.access.access, store).run(a, s.id));
+    } catch (e) {
+      if (e instanceof SyncError && e.status === 401) this.access = undefined;
+      throw e;
+    }
+  }
+}
+
+export default {
+  async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const u = new URL(req.url),
+      p = u.pathname;
+    if (req.method === "GET" && (p === "/" || p === "/privacy")) return landing(p === "/privacy");
+    if (p === "/health" && req.method === "GET")
+      return response({ ok: true, version: __VERSION__, configured: configured(env) });
+    if (
+      !(
+        (req.method === "GET" && ["/oauth/start", "/oauth/callback"].includes(p)) ||
+        (req.method === "POST" && ["/v1/login", "/v1/exchange", "/v1/session", "/v1/sync"].includes(p))
+      )
+    )
+      return response({ error: "not_found" }, 404);
+    if (!configured(env) || u.origin !== env.APP_ORIGIN) return response({ error: "not_configured" }, 503);
+    const ns =
+      env.COORDINATORS ??
+      (ctx.exports as unknown as { VaultCoordinator: DurableObjectNamespace<VaultCoordinator> })
+        .VaultCoordinator;
+    try {
+      return await ns.getByName("account:" + (await hash(env.ALLOWED_EMAIL.toLowerCase()))).fetch(req);
+    } catch {
+      return response({ error: "service_unavailable" }, 503);
+    }
+  },
+};

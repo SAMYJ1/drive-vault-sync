@@ -1,0 +1,33 @@
+.dvs-panel .dvs-state {
+  font-weight: var(--font-medium);
+  border-inline-start: 3px solid var(--interactive-accent);
+  padding: var(--size-4-3) var(--size-4-4);
+  margin: 0 0 var(--size-4-3);
+  border-radius: var(--radius-s);
+  color: var(--text-normal);
+  background: var(--background-secondary);
+  overflow-wrap: anywhere;
+}
+.dvs-panel .dvs-muted,
+.dvs-panel small {
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+.dvs-panel .dvs-warning {
+  color: var(--text-warning);
+  overflow-wrap: anywhere;
+  margin-block: var(--size-4-2);
+}
+.dvs-panel .setting-item-name {
+  overflow-wrap: anywhere;
+}
+.is-mobile .dvs-panel .setting-item {
+  flex-wrap: wrap;
+  gap: var(--size-4-2);
+}
+.is-mobile .dvs-panel .setting-item-info {
+  min-width: 9em;
+}
+.is-mobile .dvs-panel .setting-item-control {
+  flex-wrap: wrap;
+}
