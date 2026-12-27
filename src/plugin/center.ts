@@ -366,13 +366,14 @@ export class Center extends Modal {
     if (this.busy) return;
     this.busy = true;
     const token = this.token;
+    this.contentEl.querySelector(".dvs-error")?.remove();
     const controls = Array.from(this.contentEl.querySelectorAll("button,textarea")) as (
       | HTMLButtonElement
       | HTMLTextAreaElement
     )[];
     controls.forEach((c) => (c.disabled = true));
     const label = accept.textContent!;
-    accept.setText("正在保存…");
+    accept.setText(this.host.running ? "同步后保存…" : "正在保存…");
     try {
       const result = await fn();
       new Notice(result, 7000);
@@ -384,7 +385,9 @@ export class Center extends Modal {
       if (this.token === token) {
         controls.forEach((c) => (c.disabled = false));
         accept.setText(label);
-        this.problem(e);
+        this.busy = false;
+        this.synced();
+        if (!this.stale && this.token === token) this.problem(e);
       } else new Notice(describe(e));
     } finally {
       this.busy = false;

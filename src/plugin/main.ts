@@ -74,6 +74,7 @@ class VaultPlugin extends Plugin {
   grant?: { renewed?: number; expiresAt?: number; needsLogin?: boolean };
   message = "尚未连接";
   running = false;
+  private activeSync?: Promise<void>;
   private alive = true;
   private ready = false;
   private disabled = false;
@@ -257,10 +258,15 @@ class VaultPlugin extends Plugin {
     return this.client.remote(this.prefs.library, !!this.prefs.attachments);
   }
   async refreshIssues() {
+    if (this.activeSync) return this.activeSync;
     ensure(!this.running, "busy");
     await this.sync(true);
   }
   private async exclusive<T>(work: () => Promise<T>) {
+    // A periodic scan can begin between selection and confirmation. Let it
+    // finish, then revalidate the current pair before committing the choice.
+    while (this.activeSync) await this.activeSync;
+    ensure(this.alive, "stopped");
     ensure(!this.running, "busy");
     this.running = true;
     let result: T;
@@ -274,6 +280,17 @@ class VaultPlugin extends Plugin {
   }
   async resolveIssue(d: Resolution) {
     return this.exclusive(async () => {
+      const pair = this.prefs.state.pairs?.find((pair) => pair.variant.id === d.variant.id);
+      ensure(pair, "already_resolved", 409);
+      ensure(
+        pair.main.id === d.main.id &&
+          pair.main.path === d.main.path &&
+          pair.main.hash === d.main.hash &&
+          pair.variant.path === d.variant.path &&
+          pair.variant.hash === d.variant.hash,
+        "conflict_changed",
+        409,
+      );
       for (const entry of [d.main, d.variant]) {
         const content = await this.disk.read(entry.path);
         ensure((await hash(content)) === entry.hash, "conflict_changed", 409);
@@ -352,11 +369,15 @@ class VaultPlugin extends Plugin {
     }
     if (!manual && !background && (!this.prefs.auto || (Platform.isMobile && document.hidden))) return;
     this.running = true;
+    let release!: () => void;
+    this.activeSync = new Promise<void>((done) => {
+      release = done;
+    });
     window.clearTimeout(this.timer);
     const epoch = this.generation;
     this.dirtyAt = 0;
-    this.status("同步中…");
     try {
+      this.status("同步中…");
       ensure(this.client.identity?.account === this.prefs.account, "wrong_account");
       if (manual) this.disk.invalidate();
       const report = await new Engine(
@@ -399,6 +420,8 @@ class VaultPlugin extends Plugin {
       if (retry) this.schedule(delay + 50);
     } finally {
       this.running = false;
+      this.activeSync = undefined;
+      release();
       if (manual) new Notice("Drive · " + this.message);
       this.tab.redraw();
       if (this.requestAgain) {

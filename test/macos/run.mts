@@ -225,6 +225,14 @@ try {
   assert.equal(editing.preserved, "未提交的合并稿");
   assert.match(editing.warning, /已处理/);
   console.log("LIVE CENTER PASS");
+  for (const side of ["A", "B"]) {
+    flag(side, "confirmWhileSyncing");
+    const state = await poll(side, "confirmed");
+    assert.equal(state.count, 0);
+    assert.equal(state.files, 2);
+    assert.deepEqual(state.problems, []);
+  }
+  console.log("CONFIRM DURING SYNC PASS");
   await mobile.api({
     kind: "write",
     library: a.id,

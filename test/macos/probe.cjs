@@ -126,6 +126,25 @@ module.exports = class MacProbe extends Plugin {
       problems: p.prefs.state.problems,
     });
     panel.close();
+    await signal("confirmWhileSyncing");
+    await wait(() => !p.running);
+    const check = p.sync(true);
+    if (opts.side === "A") {
+      if (!p.running) throw Error("Expected sync to be in progress");
+      await p.resolveIssue({
+        opId: opts.key,
+        main: photoPair.main,
+        variant: photoPair.variant,
+        choice: "main",
+      });
+    }
+    await check;
+    await this.report({
+      stage: "confirmed",
+      count: p.prefs.state.pairs.length,
+      problems: p.prefs.state.problems,
+      files: v.getFiles().length,
+    });
     await signal("auto");
     const until = Date.now();
     await wait(() => v.getAbstractFileByPath("自动接收.md"));
